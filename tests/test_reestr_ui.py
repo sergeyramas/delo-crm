@@ -1,4 +1,6 @@
 import re
+import sys
+import types
 
 from fastapi.testclient import TestClient
 
@@ -13,7 +15,13 @@ def _assert_no_js_or_inline_style(html: str) -> None:
     assert not re.search(r"\sstyle\s*=", lowered)
 
 
-def _basic_client(tmp_path, monkeypatch) -> TestClient:
+def _extract_hidden_version(html: str) -> str:
+    m = re.search(r'<input type="hidden" name="updated_at" value="([^"]*)"', html)
+    assert m, "hidden input updated_at not found in edit form"
+    return m.group(1)
+
+
+def _basic_client(tmp_path, monkeypatch, *, demo: bool = True) -> TestClient:
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "delo.db"))
     monkeypatch.setenv("INBOUND_SECRET", SECRET)
@@ -22,6 +30,10 @@ def _basic_client(tmp_path, monkeypatch) -> TestClient:
     monkeypatch.setenv("MESSENGER_CHECK", "off")
     monkeypatch.setenv("DELO_USER_SERGEY_PASSWORD", "admin-pass")
     monkeypatch.setenv("DELO_USER_ANDREY_PASSWORD", "andrey-pass")
+    if demo:
+        monkeypatch.setenv("REESTR_DEMO", "1")
+    else:
+        monkeypatch.delenv("REESTR_DEMO", raising=False)
 
     from app.auth import hash_password
     from app.main import create_app
@@ -41,7 +53,41 @@ def _basic_client(tmp_path, monkeypatch) -> TestClient:
     return local
 
 
-def test_reestr_page_renders_stub_and_no_js(client):
+def test_reestr_no_silent_stub_without_flag(client):
+    resp = client.get("/reestr")
+    assert resp.status_code == 503
+    assert 'role="alert"' in resp.text
+    assert "Д-2026-0901" not in resp.text
+    assert "ООО Тестовый заказчик" not in resp.text
+    assert "Бэкенд реестра не подключён" in resp.text
+    assert "/reestr?demo=1" in resp.text
+
+    card = client.get("/reestr/Д-2026-0901")
+    assert card.status_code == 503
+    assert "ООО Тестовый заказчик" not in card.text
+
+    token = client.cookies["delo_csrf"]
+    edit = client.post(
+        "/reestr/Д-2026-0901/edit",
+        data={"csrf": token, "f01_order_no": "Хак"},
+    )
+    assert edit.status_code == 503
+
+    # Явный ?demo=1 включает демо-режим без REESTR_DEMO=1
+    demo_resp = client.get("/reestr?demo=1")
+    assert demo_resp.status_code == 200
+    assert "Демо-режим" in demo_resp.text
+    assert "Д-2026-0901" in demo_resp.text
+    assert "/reestr/Д-2026-0901?demo=1" in demo_resp.text
+
+    demo_card = client.get("/reestr/Д-2026-0901?demo=1")
+    assert demo_card.status_code == 200
+    assert "1. Номер заявки заказчика" in demo_card.text
+    assert "Хак" not in demo_card.text
+
+
+def test_reestr_page_renders_stub_and_no_js(client, monkeypatch):
+    monkeypatch.setenv("REESTR_DEMO", "1")
     home = client.get("/")
     assert home.status_code == 200
     assert 'href="/reestr"' in home.text
@@ -63,7 +109,43 @@ def test_reestr_page_renders_stub_and_no_js(client):
     assert "В работе" in resp.text
 
 
-def test_reestr_filters_empty_and_validation(client):
+def test_reestr_demo_links_never_404_and_link_real_package_when_present(client, monkeypatch):
+    monkeypatch.setenv("REESTR_DEMO", "1")
+    all_rows = client.get("/reestr", params={"date_from": "", "date_to": ""})
+    assert all_rows.status_code == 200
+
+    # Все ссылки на дела и карточки из таблицы должны открываться (200), без битых 404
+    hrefs = re.findall(r'<tbody>.*?</tbody>', all_rows.text, flags=re.S)
+    assert hrefs
+    row_links = re.findall(r'href="([^"]+)"', hrefs[0])
+    assert len(row_links) >= 10
+    for href in row_links:
+        assert not href.startswith("/packages/"), f"unlinked stub pointed to {href}"
+        r = client.get(href)
+        assert r.status_code == 200, f"broken link {href} -> {r.status_code}"
+
+    # Если связанный пакет реально есть в packages, номер дела ведёт на /packages/{id} и открывается
+    with client.app.state.db.tx() as conn:
+        conn.execute(
+            """INSERT INTO packages
+               (number, year, seq, status, stage, source, created_at, updated_at)
+               VALUES ('Д-2026-0901', 2026, 901, 'podpisano', 'v_puti', 'robot',
+                       '2026-12-01T09:10:00', '2026-12-01T11:25:00')"""
+        )
+        pkg_id = conn.execute("SELECT id FROM packages WHERE number = 'Д-2026-0901'").fetchone()["id"]
+
+    with_pkg = client.get("/reestr")
+    assert with_pkg.status_code == 200
+    assert f'href="/packages/{pkg_id}"' in with_pkg.text
+    assert client.get(f"/packages/{pkg_id}").status_code == 200
+
+    card_with_pkg = client.get("/reestr/Д-2026-0901")
+    assert card_with_pkg.status_code == 200
+    assert f'href="/packages/{pkg_id}"' in card_with_pkg.text
+
+
+def test_reestr_filters_empty_and_validation(client, monkeypatch):
+    monkeypatch.setenv("REESTR_DEMO", "1")
     filtered = client.get("/reestr", params={"customer": "Образцов", "tn": "yes"})
     assert filtered.status_code == 200
     assert "Д-2026-0902" in filtered.text
@@ -84,26 +166,28 @@ def test_reestr_filters_empty_and_validation(client):
     assert bad_range.status_code == 422
 
     bad_stage = client.get("/reestr", params={"stage": "unknown_stage"})
-    assert bad_range.status_code == 422
     assert bad_stage.status_code == 422
 
     bad_tn = client.get("/reestr", params={"tn": "maybe"})
     assert bad_tn.status_code == 422
 
 
-def test_reestr_card_edit_writes_log_and_updates_table(client):
+def test_reestr_card_edit_writes_log_and_updates_table(client, monkeypatch):
+    monkeypatch.setenv("REESTR_DEMO", "1")
     card = client.get("/reestr/Д-2026-0901")
     assert card.status_code == 200
     _assert_no_js_or_inline_style(card.text)
     assert "1. Номер заявки заказчика" in card.text
     assert "17. ТН отправлены" in card.text
     assert "Журнал изменений" in card.text
+    version = _extract_hidden_version(card.text)
 
     token = client.cookies["delo_csrf"]
     bad_amt = client.post(
         "/reestr/Д-2026-0901/edit",
         data={
             "csrf": token,
+            "updated_at": version,
             "f01_order_no": "Т-101",
             "f02_order_date": "2026-12-01",
             "f03_customer": "ООО Тестовый заказчик",
@@ -118,6 +202,7 @@ def test_reestr_card_edit_writes_log_and_updates_table(client):
         "/reestr/Д-2026-0901/edit",
         data={
             "csrf": token,
+            "updated_at": version,
             "f01_order_no": "Т-101-ПРАВКА",
             "f02_order_date": "2026-12-01",
             "f03_customer": "ООО Тестовый заказчик",
@@ -149,8 +234,202 @@ def test_reestr_card_edit_writes_log_and_updates_table(client):
     assert missing.status_code == 404
 
 
+def test_reestr_optimistic_lock_two_cards_demo(client, monkeypatch):
+    monkeypatch.setenv("REESTR_DEMO", "1")
+    # Открыты две карточки одного дела одновременно
+    card1 = client.get("/reestr/Д-2026-0901")
+    card2 = client.get("/reestr/Д-2026-0901")
+    assert card1.status_code == 200 and card2.status_code == 200
+    v1 = _extract_hidden_version(card1.text)
+    v2 = _extract_hidden_version(card2.text)
+    assert v1 == v2
+
+    token = client.cookies["delo_csrf"]
+    base_fields = {
+        "csrf": token,
+        "f01_order_no": "Т-101",
+        "f02_order_date": "2026-12-01",
+        "f03_customer": "ООО Тестовый заказчик",
+        "f04_customer_inn": "",
+        "f05_customer_addr": "",
+        "f06_route": "Город А -> Город Б",
+        "f07_driver": "Иванов Тест",
+        "f08_vehicle": "А000АА21",
+        "f09_amount_rub": "120000",
+        "f10_payment": "10 б/д по оригиналам",
+        "f11_postal_addr": "",
+        "f12_ext_id": "ATI-9001",
+        "f13_carrier": "ООО Тест-Перевозчик",
+        "f14_carrier_inn": "0000000000",
+        "f15_our_order_no": "Д-2026-0901",
+        "f15_our_order_date": "2026-12-01",
+        "f16_requests": "Тент, боковая погрузка",
+    }
+
+    # Первая карточка сохраняет новую сумму 250000
+    save1 = client.post(
+        "/reestr/Д-2026-0901/edit",
+        data={**base_fields, "updated_at": v1, "f09_amount_rub": "250000"},
+        follow_redirects=True,
+    )
+    assert save1.status_code == 200
+    assert 'value="250000"' in save1.text
+
+    # Вторая (устаревшая) форма меняет только номер заявки и несёт старую сумму 120000 и старую версию v2
+    save2 = client.post(
+        "/reestr/Д-2026-0901/edit",
+        data={**base_fields, "updated_at": v2, "f01_order_no": "Т-101-СТАРАЯ-ФОРМА"},
+    )
+    assert save2.status_code == 409
+    assert "дело изменено, обновите страницу" in save2.text.lower()
+
+    # Проверяем, что запись не затёрлась и ни сумма, ни номер заявки из устаревшей формы не записались
+    fresh = client.get("/reestr/Д-2026-0901")
+    assert fresh.status_code == 200
+    assert 'value="250000"' in fresh.text
+    assert 'value="Т-101"' in fresh.text
+    assert "Т-101-СТАРАЯ-ФОРМА" not in fresh.text
+
+
+def test_reestr_optimistic_lock_two_cards_sqlite_tx(client, monkeypatch):
+    # Проверяем ту же блокировку в реальной SQLite-транзакции поверх app.reestr + reestr_cases
+    with client.app.state.db.lock:
+        client.app.state.db.conn.executescript("""
+            CREATE TABLE reestr_cases (
+                id INTEGER PRIMARY KEY,
+                package_id INTEGER,
+                number TEXT NOT NULL UNIQUE,
+                f01_order_no TEXT NOT NULL DEFAULT '',
+                f02_order_date TEXT NOT NULL DEFAULT '',
+                f03_customer TEXT NOT NULL DEFAULT '',
+                f04_customer_inn TEXT NOT NULL DEFAULT '',
+                f05_customer_addr TEXT NOT NULL DEFAULT '',
+                f06_route TEXT NOT NULL DEFAULT '',
+                f07_driver TEXT NOT NULL DEFAULT '',
+                f08_vehicle TEXT NOT NULL DEFAULT '',
+                f09_amount_rub INTEGER,
+                f10_payment TEXT NOT NULL DEFAULT '',
+                f11_postal_addr TEXT NOT NULL DEFAULT '',
+                f12_ext_id TEXT NOT NULL DEFAULT '',
+                f13_carrier TEXT NOT NULL DEFAULT '',
+                f14_carrier_inn TEXT NOT NULL DEFAULT '',
+                f15_our_order_no TEXT NOT NULL DEFAULT '',
+                f15_our_order_date TEXT NOT NULL DEFAULT '',
+                f16_requests TEXT NOT NULL DEFAULT '',
+                f17_tn_sent INTEGER NOT NULL DEFAULT 0,
+                tn_sent_at TEXT NOT NULL DEFAULT '',
+                crm_stage TEXT NOT NULL DEFAULT 'v_puti',
+                reestr_stage TEXT NOT NULL DEFAULT 'v_puti',
+                mirror_sent_at TEXT NOT NULL DEFAULT '',
+                unparsed_json TEXT NOT NULL DEFAULT '[]',
+                manual_json TEXT NOT NULL DEFAULT '[]',
+                owner TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'robot',
+                received_at TEXT NOT NULL DEFAULT '',
+                last_change_at TEXT NOT NULL DEFAULT '',
+                deleted_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE reestr_log (
+                id INTEGER PRIMARY KEY,
+                number TEXT NOT NULL,
+                at TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                via TEXT NOT NULL,
+                field TEXT NOT NULL,
+                old_value TEXT NOT NULL,
+                new_value TEXT NOT NULL
+            );
+            CREATE TABLE reestr_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            INSERT INTO reestr_cases (
+                number, f01_order_no, f02_order_date, f03_customer, f09_amount_rub,
+                reestr_stage, received_at, last_change_at, created_at, updated_at
+            ) VALUES (
+                'Д-2026-0777', 'Т-777', '2026-12-01', 'ООО Реальный БД', 100000,
+                'v_puti', '2026-12-01T10:00:00+03:00', '2026-12-01T10:00:00+03:00',
+                '2026-12-01T10:00:00+03:00', '2026-12-01T10:00:00+03:00'
+            );
+        """)
+
+    fake_reestr = types.ModuleType("app.reestr")
+
+    def select_reestr(db, filters):
+        rows = db.q("SELECT * FROM reestr_cases WHERE deleted_at = '' ORDER BY id DESC")
+        return {"items": rows, "page": 1, "pages": 1, "total": len(rows)}
+
+    def upsert_reestr(conn, number, fields, *, actor="", via="manual", now=""):
+        assert conn.in_transaction
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        vals = list(fields.values()) + [now, now, number]
+        conn.execute(
+            f"UPDATE reestr_cases SET {sets}, last_change_at = ?, updated_at = ? WHERE number = ?",
+            vals,
+        )
+        for k, v in fields.items():
+            conn.execute(
+                "INSERT INTO reestr_log (number, at, actor, via, field, old_value, new_value) "
+                "VALUES (?, ?, ?, ?, ?, '', ?)",
+                (number, now, actor, via, k, "" if v is None else str(v)),
+            )
+
+    fake_reestr.select_reestr = select_reestr
+    fake_reestr.upsert_reestr = upsert_reestr
+    monkeypatch.setitem(sys.modules, "app.reestr", fake_reestr)
+
+    card1 = client.get("/reestr/Д-2026-0777")
+    card2 = client.get("/reestr/Д-2026-0777")
+    assert card1.status_code == 200 and card2.status_code == 200
+    v1 = _extract_hidden_version(card1.text)
+    v2 = _extract_hidden_version(card2.text)
+
+    token = client.cookies["delo_csrf"]
+    base_fields = {
+        "csrf": token,
+        "f01_order_no": "Т-777",
+        "f02_order_date": "2026-12-01",
+        "f03_customer": "ООО Реальный БД",
+        "f04_customer_inn": "",
+        "f05_customer_addr": "",
+        "f06_route": "",
+        "f07_driver": "",
+        "f08_vehicle": "",
+        "f09_amount_rub": "100000",
+        "f10_payment": "",
+        "f11_postal_addr": "",
+        "f12_ext_id": "",
+        "f13_carrier": "",
+        "f14_carrier_inn": "",
+        "f15_our_order_no": "",
+        "f15_our_order_date": "",
+        "f16_requests": "",
+    }
+
+    r1 = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**base_fields, "updated_at": v1, "f09_amount_rub": "333000"},
+        follow_redirects=True,
+    )
+    assert r1.status_code == 200
+    assert 'value="333000"' in r1.text
+
+    r2 = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**base_fields, "updated_at": v2, "f01_order_no": "Т-777-ЗАТИРКА"},
+    )
+    assert r2.status_code == 409
+    assert "дело изменено, обновите страницу" in r2.text.lower()
+
+    row = client.app.state.db.one("SELECT f01_order_no, f09_amount_rub FROM reestr_cases WHERE number = 'Д-2026-0777'")
+    assert row["f09_amount_rub"] == 333000
+    assert row["f01_order_no"] == "Т-777"
+
+
 def test_reestr_roles_csrf_delete_and_settings(tmp_path, monkeypatch):
-    local = _basic_client(tmp_path, monkeypatch)
+    local = _basic_client(tmp_path, monkeypatch, demo=True)
 
     # Operator: read-only, no edit/delete/settings controls, 403 on POST
     oper_page = local.get("/reestr", auth=("oper", "oper-pass"))

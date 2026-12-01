@@ -1,8 +1,8 @@
 """Экран «Реестр заявок» и карточка правки строки (S3-5).
 
 Без JavaScript (CSP script-src 'none'). Работает поверх app.reestr, когда
-бэкенд-модуль и таблицы S3-2/S3-4/S3-7 готовы, и на выдуманных заглушках
-(раздел 6.3 спеки), пока серверная часть пишется параллельно.
+бэкенд-модуль и таблицы S3-2/S3-4/S3-7 готовы. Демо-заглушка включается
+только явно (REESTR_DEMO=1 или ?demo=1), без тихой подмены.
 """
 
 from __future__ import annotations
@@ -10,7 +10,9 @@ from __future__ import annotations
 import importlib
 import inspect
 import json
+import os
 import re
+import threading
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode
 
@@ -444,95 +446,116 @@ def _stub_logs() -> list[dict]:
 
 
 class _StubStore:
-    """Временное хранилище на выдуманных данных, пока не готов app.reestr."""
+    """Временное хранилище на тестовых данных для явного демо-режима."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.rows: list[dict] = _stub_rows()
         self.logs: list[dict] = _stub_logs()
         self.settings: dict[str, str] = dict(DEFAULT_SETTINGS)
 
     def get_settings(self) -> dict[str, str]:
-        return dict(self.settings)
+        with self._lock:
+            return dict(self.settings)
 
     def set_settings(self, values: dict[str, str]) -> dict[str, str]:
-        self.settings.update(values)
-        return dict(self.settings)
+        with self._lock:
+            self.settings.update(values)
+            return dict(self.settings)
 
     def select(self, filters: dict) -> dict:
-        date_by = filters.get("date_by") or "received"
-        date_from = filters.get("date_from") or ""
-        date_to = filters.get("date_to") or ""
-        stage = filters.get("stage") or ""
-        customer = (filters.get("customer") or "").strip().lower()
-        carrier = (filters.get("carrier") or "").strip().lower()
-        driver = (filters.get("driver") or "").strip().lower()
-        tn = filters.get("tn") or ""
-        page = int(filters.get("page") or 1)
+        with self._lock:
+            date_by = filters.get("date_by") or "received"
+            date_from = filters.get("date_from") or ""
+            date_to = filters.get("date_to") or ""
+            stage = filters.get("stage") or ""
+            customer = (filters.get("customer") or "").strip().lower()
+            carrier = (filters.get("carrier") or "").strip().lower()
+            driver = (filters.get("driver") or "").strip().lower()
+            tn = filters.get("tn") or ""
+            page = int(filters.get("page") or 1)
 
-        matched = []
-        for row in self.rows:
-            if row.get("deleted_at"):
-                continue
-            dt_val = (row.get("f02_order_date") if date_by == "order" else row.get("received_at", "")[:10]) or ""
-            if date_from and (not dt_val or dt_val < date_from):
-                continue
-            if date_to and (not dt_val or dt_val > date_to):
-                continue
-            if stage and row.get("reestr_stage") != stage:
-                continue
-            if customer and customer not in (row.get("f03_customer") or "").lower():
-                continue
-            if carrier and carrier not in (row.get("f13_carrier") or "").lower():
-                continue
-            if driver and driver not in (row.get("f07_driver") or "").lower():
-                continue
-            if tn == "yes" and int(row.get("f17_tn_sent") or 0) != 1:
-                continue
-            if tn == "no" and int(row.get("f17_tn_sent") or 0) != 0:
-                continue
-            matched.append(dict(row))
+            matched = []
+            for row in self.rows:
+                if row.get("deleted_at"):
+                    continue
+                dt_val = (row.get("f02_order_date") if date_by == "order" else row.get("received_at", "")[:10]) or ""
+                if date_from and (not dt_val or dt_val < date_from):
+                    continue
+                if date_to and (not dt_val or dt_val > date_to):
+                    continue
+                if stage and row.get("reestr_stage") != stage:
+                    continue
+                if customer and customer not in (row.get("f03_customer") or "").lower():
+                    continue
+                if carrier and carrier not in (row.get("f13_carrier") or "").lower():
+                    continue
+                if driver and driver not in (row.get("f07_driver") or "").lower():
+                    continue
+                if tn == "yes" and int(row.get("f17_tn_sent") or 0) != 1:
+                    continue
+                if tn == "no" and int(row.get("f17_tn_sent") or 0) != 0:
+                    continue
+                matched.append(dict(row))
 
-        matched.sort(key=lambda r: (r.get("received_at", ""), r.get("id", 0)), reverse=True)
-        totals = _compute_totals(matched)
-        total = len(matched)
-        pages = max(1, (total + LIST_PAGE_SIZE - 1) // LIST_PAGE_SIZE)
-        page = min(max(1, page), pages)
-        offset = (page - 1) * LIST_PAGE_SIZE
-        return {
-            "items": matched[offset : offset + LIST_PAGE_SIZE],
-            "totals": totals,
-            "page": page,
-            "pages": pages,
-            "total": total,
-        }
+            matched.sort(key=lambda r: (r.get("received_at", ""), r.get("id", 0)), reverse=True)
+            totals = _compute_totals(matched)
+            total = len(matched)
+            pages = max(1, (total + LIST_PAGE_SIZE - 1) // LIST_PAGE_SIZE)
+            page = min(max(1, page), pages)
+            offset = (page - 1) * LIST_PAGE_SIZE
+            return {
+                "items": matched[offset : offset + LIST_PAGE_SIZE],
+                "totals": totals,
+                "page": page,
+                "pages": pages,
+                "total": total,
+            }
 
     def get_case(self, number: str) -> tuple[dict, list[dict]]:
-        for row in self.rows:
-            if row["number"] == number and not row.get("deleted_at"):
-                logs = [dict(l) for l in self.logs if l["number"] == number]
-                logs.sort(key=lambda l: l["id"], reverse=True)
-                return dict(row), logs
-        raise ApiError(404, "Запись реестра не найдена.")
-
-    def update_case(self, number: str, fields: dict, actor: str) -> dict:
-        target = None
-        for row in self.rows:
-            if row["number"] == number and not row.get("deleted_at"):
-                target = row
-                break
-        if target is None:
+        with self._lock:
+            for row in self.rows:
+                if row["number"] == number and not row.get("deleted_at"):
+                    logs = [dict(l) for l in self.logs if l["number"] == number]
+                    logs.sort(key=lambda l: l["id"], reverse=True)
+                    return dict(row), logs
             raise ApiError(404, "Запись реестра не найдена.")
 
-        moment = now_msk_iso()
-        unparsed = set(_parse_json_list(target.get("unparsed_json")))
-        manual = set(_parse_json_list(target.get("manual_json")))
-        changed = []
+    def update_case(
+        self,
+        number: str,
+        parsed_fields: dict,
+        actor: str,
+        *,
+        expected_version: str,
+    ) -> dict:
+        with self._lock:
+            target = None
+            for row in self.rows:
+                if row["number"] == number and not row.get("deleted_at"):
+                    target = row
+                    break
+            if target is None:
+                raise ApiError(404, "Запись реестра не найдена.")
 
-        for key, new_val in fields.items():
-            old_val = target.get(key)
-            if old_val != new_val:
+            current_version = _row_version(target)
+            if not expected_version or expected_version != current_version:
+                raise ApiError(409, "Дело изменено, обновите страницу.")
+
+            changed_fields = {
+                key: new_val for key, new_val in parsed_fields.items()
+                if _field_changed(target.get(key), new_val, key)
+            }
+            if not changed_fields:
+                return dict(target)
+
+            moment = _next_moment(str(target.get("updated_at") or ""))
+            unparsed = set(_parse_json_list(target.get("unparsed_json")))
+            manual = set(_parse_json_list(target.get("manual_json")))
+
+            for key, new_val in changed_fields.items():
+                old_val = target.get(key)
                 target[key] = new_val
-                changed.append(key)
                 manual.add(key)
                 self.logs.append({
                     "id": len(self.logs) + 1,
@@ -544,63 +567,118 @@ class _StubStore:
                     "old_value": "" if old_val is None else str(old_val),
                     "new_value": "" if new_val is None else str(new_val),
                 })
-            if key == "f09_amount_rub":
-                if new_val is None:
-                    unparsed.add(key)
-                else:
-                    unparsed.discard(key)
-            elif key != "f17_tn_sent":
-                if new_val:
-                    unparsed.discard(key)
+                if key == "f09_amount_rub":
+                    if new_val is None:
+                        unparsed.add(key)
+                    else:
+                        unparsed.discard(key)
+                elif key != "f17_tn_sent":
+                    if new_val:
+                        unparsed.discard(key)
 
-        if "f17_tn_sent" in changed:
-            target["tn_sent_at"] = moment if int(target["f17_tn_sent"] or 0) == 1 else ""
+            if "f17_tn_sent" in changed_fields:
+                target["tn_sent_at"] = moment if int(target["f17_tn_sent"] or 0) == 1 else ""
 
-        new_stage = _derive_stage(
-            target.get("crm_stage", ""),
-            target.get("mirror_sent_at", ""),
-            int(target.get("f17_tn_sent") or 0),
-        )
-        if new_stage != target.get("reestr_stage"):
-            old_stage = target.get("reestr_stage", "")
-            target["reestr_stage"] = new_stage
-            self.logs.append({
-                "id": len(self.logs) + 1,
-                "number": number,
-                "at": moment,
-                "actor": actor,
-                "via": "manual",
-                "field": "_stage",
-                "old_value": old_stage,
-                "new_value": new_stage,
-            })
-
-        target["unparsed_json"] = json.dumps(sorted(unparsed), ensure_ascii=False)
-        target["manual_json"] = json.dumps(sorted(manual), ensure_ascii=False)
-        if changed:
-            target["last_change_at"] = moment
-            target["updated_at"] = moment
-        return dict(target)
-
-    def soft_delete(self, number: str, actor: str) -> None:
-        for row in self.rows:
-            if row["number"] == number and not row.get("deleted_at"):
-                moment = now_msk_iso()
-                row["deleted_at"] = moment
-                row["last_change_at"] = moment
-                row["updated_at"] = moment
+            new_stage = _derive_stage(
+                target.get("crm_stage", ""),
+                target.get("mirror_sent_at", ""),
+                int(target.get("f17_tn_sent") or 0),
+            )
+            if new_stage != target.get("reestr_stage"):
+                old_stage = target.get("reestr_stage", "")
+                target["reestr_stage"] = new_stage
                 self.logs.append({
                     "id": len(self.logs) + 1,
                     "number": number,
                     "at": moment,
                     "actor": actor,
                     "via": "manual",
-                    "field": "_delete",
-                    "old_value": "",
-                    "new_value": moment,
+                    "field": "_stage",
+                    "old_value": old_stage,
+                    "new_value": new_stage,
                 })
-                return
-        raise ApiError(404, "Запись реестра не найдена.")
+
+            target["unparsed_json"] = json.dumps(sorted(unparsed), ensure_ascii=False)
+            target["manual_json"] = json.dumps(sorted(manual), ensure_ascii=False)
+            target["last_change_at"] = moment
+            target["updated_at"] = moment
+            return dict(target)
+
+    def soft_delete(self, number: str, actor: str) -> None:
+        with self._lock:
+            for row in self.rows:
+                if row["number"] == number and not row.get("deleted_at"):
+                    moment = _next_moment(str(row.get("updated_at") or ""))
+                    row["deleted_at"] = moment
+                    row["last_change_at"] = moment
+                    row["updated_at"] = moment
+                    self.logs.append({
+                        "id": len(self.logs) + 1,
+                        "number": number,
+                        "at": moment,
+                        "actor": actor,
+                        "via": "manual",
+                        "field": "_delete",
+                        "old_value": "",
+                        "new_value": moment,
+                    })
+                    return
+            raise ApiError(404, "Запись реестра не найдена.")
+
+
+def _truthy(raw: str | None) -> bool:
+    return (raw or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _demo_query_enabled(request: Request, form=None) -> bool:
+    if _truthy(request.query_params.get("demo")):
+        return True
+    if form is not None and _truthy(_form_last(form, "demo")):
+        return True
+    return False
+
+
+def _demo_env_enabled() -> bool:
+    return _truthy(os.environ.get("REESTR_DEMO"))
+
+
+def _demo_enabled(request: Request, form=None) -> bool:
+    return _demo_env_enabled() or _demo_query_enabled(request, form)
+
+
+def _row_version(row: dict) -> str:
+    ver = row.get("version")
+    upd = str(row.get("updated_at") or "")
+    chg = str(row.get("last_change_at") or "")
+    if ver is not None and ver != "":
+        return f"v{ver}|{upd}"
+    return upd or chg or str(row.get("id") or "")
+
+
+def _next_moment(prev_updated_at: str) -> str:
+    moment = now_msk_iso()
+    if not prev_updated_at:
+        return moment
+    try:
+        cur_dt = datetime.fromisoformat(moment)
+        prev_dt = datetime.fromisoformat(prev_updated_at.replace("Z", "+00:00"))
+        if prev_dt.tzinfo is None:
+            prev_dt = prev_dt.replace(tzinfo=MSK)
+        if cur_dt <= prev_dt:
+            moment = (prev_dt.astimezone(MSK) + timedelta(seconds=1)).isoformat(timespec="seconds")
+    except ValueError:
+        if moment == prev_updated_at:
+            moment = f"{moment}#"
+    return moment
+
+
+def _field_changed(current_val, new_val, key: str) -> bool:
+    if key == "f09_amount_rub":
+        cur_norm = None if current_val in (None, "") else int(current_val)
+        return cur_norm != new_val
+    if key == "f17_tn_sent":
+        return int(current_val or 0) != int(new_val or 0)
+    return ("" if current_val is None else str(current_val)) != ("" if new_val is None else str(new_val))
 
 
 def _stub_store(request: Request) -> _StubStore:
@@ -647,6 +725,15 @@ def _reestr_backend(db):
     return mod
 
 
+def _backend_mode(request: Request, form=None) -> tuple[str, object | None]:
+    mod = _reestr_backend(request.app.state.db)
+    if mod is not None:
+        return "db", mod
+    if _demo_enabled(request, form):
+        return "demo", None
+    return "unavailable", None
+
+
 def _call_with_db(fn, db, *args, **kwargs):
     params = list(inspect.signature(fn).parameters.values())
     if params and params[0].name in {"db", "database"}:
@@ -657,11 +744,12 @@ def _call_with_db(fn, db, *args, **kwargs):
     return fn(*args, **kwargs)
 
 
-def _get_settings(request: Request) -> dict[str, str]:
-    db = request.app.state.db
-    mod = _reestr_backend(db)
-    if mod is None:
+def _get_settings(request: Request, *, mode: str, mod) -> dict[str, str]:
+    if mode == "demo":
         return _stub_store(request).get_settings()
+    if mode != "db":
+        return dict(DEFAULT_SETTINGS)
+    db = request.app.state.db
     fn = getattr(mod, "get_settings", None)
     if callable(fn):
         raw = _call_with_db(fn, db)
@@ -675,11 +763,12 @@ def _get_settings(request: Request) -> dict[str, str]:
     return merged
 
 
-def _save_settings(request: Request, values: dict[str, str]) -> dict[str, str]:
-    db = request.app.state.db
-    mod = _reestr_backend(db)
-    if mod is None:
+def _save_settings(request: Request, values: dict[str, str], *, mode: str, mod) -> dict[str, str]:
+    if mode == "demo":
         return _stub_store(request).set_settings(values)
+    if mode != "db":
+        raise ApiError(503, "Бэкенд реестра не подключён.")
+    db = request.app.state.db
     fn = getattr(mod, "set_settings", None)
     if callable(fn):
         return _call_with_db(fn, db, values)
@@ -690,14 +779,15 @@ def _save_settings(request: Request, values: dict[str, str]) -> dict[str, str]:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (k, v),
             )
-    return _get_settings(request)
+    return _get_settings(request, mode=mode, mod=mod)
 
 
-def _select_reestr(request: Request, filters: dict) -> dict:
-    db = request.app.state.db
-    mod = _reestr_backend(db)
-    if mod is None:
+def _select_reestr(request: Request, filters: dict, *, mode: str, mod) -> dict:
+    if mode == "demo":
         return _stub_store(request).select(filters)
+    if mode != "db":
+        raise ApiError(503, "Бэкенд реестра не подключён.")
+    db = request.app.state.db
     fn = getattr(mod, "select_reestr", None) or getattr(mod, "list_reestr", None)
     if callable(fn):
         params = list(inspect.signature(fn).parameters.values())
@@ -710,11 +800,12 @@ def _select_reestr(request: Request, filters: dict) -> dict:
     raise ApiError(500, "Функция выборки реестра не найдена.")
 
 
-def _get_case(request: Request, number: str) -> tuple[dict, list[dict]]:
-    db = request.app.state.db
-    mod = _reestr_backend(db)
-    if mod is None:
+def _get_case(request: Request, number: str, *, mode: str, mod) -> tuple[dict, list[dict]]:
+    if mode == "demo":
         return _stub_store(request).get_case(number)
+    if mode != "db":
+        raise ApiError(503, "Бэкенд реестра не подключён.")
+    db = request.app.state.db
     fn = getattr(mod, "get_reestr_case", None) or getattr(mod, "get_case", None)
     if callable(fn):
         res = _call_with_db(fn, db, number)
@@ -728,34 +819,75 @@ def _get_case(request: Request, number: str) -> tuple[dict, list[dict]]:
     return row, logs
 
 
-def _update_case(request: Request, number: str, fields: dict, actor: str) -> None:
-    db = request.app.state.db
-    mod = _reestr_backend(db)
-    if mod is None:
-        _stub_store(request).update_case(number, fields, actor)
+def _save_case_edit(
+    request: Request,
+    number: str,
+    parsed_fields: dict,
+    actor: str,
+    *,
+    expected_version: str,
+    mode: str,
+    mod,
+) -> None:
+    if mode == "demo":
+        _stub_store(request).update_case(
+            number,
+            parsed_fields,
+            actor,
+            expected_version=expected_version,
+        )
         return
-    with db.tx() as conn:
-        mod.upsert_reestr(conn, number, fields, actor=actor, via="manual", now=now_msk_iso())
-
-
-def _delete_case(request: Request, number: str, actor: str) -> None:
+    if mode != "db":
+        raise ApiError(503, "Бэкенд реестра не подключён.")
     db = request.app.state.db
-    mod = _reestr_backend(db)
-    if mod is None:
+    with db.tx() as conn:
+        row_raw = conn.execute(
+            "SELECT * FROM reestr_cases WHERE number = ? AND deleted_at = ''",
+            (number,),
+        ).fetchone()
+        if row_raw is None:
+            raise ApiError(404, "Запись реестра не найдена.")
+        current = dict(row_raw)
+        current_version = _row_version(current)
+        if not expected_version or expected_version != current_version:
+            raise ApiError(409, "Дело изменено, обновите страницу.")
+        changed_fields = {
+            key: val for key, val in parsed_fields.items()
+            if _field_changed(current.get(key), val, key)
+        }
+        if changed_fields:
+            moment = _next_moment(str(current.get("updated_at") or ""))
+            mod.upsert_reestr(conn, number, changed_fields, actor=actor, via="manual", now=moment)
+            after_raw = conn.execute(
+                "SELECT * FROM reestr_cases WHERE number = ?",
+                (number,),
+            ).fetchone()
+            if after_raw is not None and _row_version(dict(after_raw)) == current_version:
+                conn.execute(
+                    "UPDATE reestr_cases SET updated_at = ?, last_change_at = ? WHERE number = ?",
+                    (moment, moment, number),
+                )
+
+
+def _delete_case(request: Request, number: str, actor: str, *, mode: str, mod) -> None:
+    if mode == "demo":
         _stub_store(request).soft_delete(number, actor)
         return
+    if mode != "db":
+        raise ApiError(503, "Бэкенд реестра не подключён.")
+    db = request.app.state.db
     fn = getattr(mod, "delete_reestr", None) or getattr(mod, "soft_delete_reestr", None)
     if callable(fn):
         _call_with_db(fn, db, number, actor=actor)
         return
-    moment = now_msk_iso()
     with db.tx() as conn:
         row = conn.execute(
-            "SELECT number FROM reestr_cases WHERE number = ? AND deleted_at = ''",
+            "SELECT number, updated_at FROM reestr_cases WHERE number = ? AND deleted_at = ''",
             (number,),
         ).fetchone()
         if row is None:
             raise ApiError(404, "Запись реестра не найдена.")
+        moment = _next_moment(str(row["updated_at"] or ""))
         conn.execute(
             "UPDATE reestr_cases SET deleted_at = ?, last_change_at = ?, updated_at = ? WHERE number = ?",
             (moment, moment, moment, number),
@@ -767,12 +899,36 @@ def _delete_case(request: Request, number: str, actor: str) -> None:
         )
 
 
-def _view_row(row: dict, settings: dict[str, str]) -> dict:
+def _package_id_map(db, rows: list[dict]) -> tuple[set[int], dict[str, int]]:
+    pkg_ids = {int(r["package_id"]) for r in rows if r.get("package_id")}
+    numbers = {str(r["number"]) for r in rows if r.get("number")}
+    existing_ids: set[int] = set()
+    by_number: dict[str, int] = {}
+    if pkg_ids:
+        placeholders = ",".join("?" for _ in pkg_ids)
+        for row in db.q(f"SELECT id FROM packages WHERE id IN ({placeholders})", tuple(pkg_ids)):
+            existing_ids.add(int(row["id"]))
+    if numbers:
+        placeholders = ",".join("?" for _ in numbers)
+        for row in db.q(f"SELECT id, number FROM packages WHERE number IN ({placeholders})", tuple(numbers)):
+            by_number[str(row["number"])] = int(row["id"])
+    return existing_ids, by_number
+
+
+def _view_row(
+    row: dict,
+    settings: dict[str, str],
+    *,
+    existing_pkg_ids: set[int] | None = None,
+    pkg_by_number: dict[str, int] | None = None,
+    demo_query: bool = False,
+) -> dict:
     unparsed = set(_parse_json_list(row.get("unparsed_json")))
     manual = set(_parse_json_list(row.get("manual_json")))
     out = dict(row)
     out["unparsed"] = unparsed
     out["manual"] = manual
+    out["version"] = _row_version(row)
     out["stage_label"] = STAGE_LABEL.get(row.get("reestr_stage", ""), row.get("reestr_stage", ""))
     out["updated_label"] = _fmt_msk_dt(row.get("last_change_at") or row.get("updated_at") or "")
     out["received_label"] = _fmt_msk_dt(row.get("received_at") or "")
@@ -804,6 +960,16 @@ def _view_row(row: dict, settings: dict[str, str]) -> dict:
 
     out["tn_label"] = "да" if int(row.get("f17_tn_sent") or 0) == 1 else "нет"
     out["tn_sent_label"] = _fmt_msk_dt(row.get("tn_sent_at") or "") if row.get("tn_sent_at") else ""
+
+    linked_pkg_id = None
+    raw_pkg_id = row.get("package_id")
+    if raw_pkg_id and existing_pkg_ids and int(raw_pkg_id) in existing_pkg_ids:
+        linked_pkg_id = int(raw_pkg_id)
+    elif pkg_by_number and row.get("number") in pkg_by_number:
+        linked_pkg_id = pkg_by_number[row["number"]]
+    out["linked_package_id"] = linked_pkg_id
+    out["package_href"] = f"/packages/{linked_pkg_id}" if linked_pkg_id else ""
+    out["card_href"] = f"/reestr/{row['number']}{'?demo=1' if demo_query else ''}"
     return out
 
 
@@ -875,7 +1041,13 @@ def _validate_filters(filters: dict) -> None:
         raise ApiError(422, "Фильтр ТН допускает значения: все, да или нет.")
 
 
-def _build_query(filters: dict, explicit_dates: bool = True, **overrides) -> str:
+def _build_query(
+    filters: dict,
+    explicit_dates: bool = True,
+    *,
+    demo_query: bool = False,
+    **overrides,
+) -> str:
     merged = dict(filters)
     merged.update(overrides)
     params: list[tuple[str, str]] = []
@@ -897,6 +1069,8 @@ def _build_query(filters: dict, explicit_dates: bool = True, **overrides) -> str
     page = int(merged.get("page") or 1)
     if page > 1:
         params.append(("page", str(page)))
+    if demo_query:
+        params.append(("demo", "1"))
     return urlencode(params)
 
 
@@ -906,18 +1080,35 @@ def _render_reestr(
     filters: dict,
     explicit_dates: bool,
     *,
+    mode: str,
+    mod,
+    demo_query: bool = False,
     filter_err: str = "",
     status_code: int = 200,
     settings_form: dict[str, str] | None = None,
     settings_err: str = "",
+    backend_err: str = "",
 ):
-    if filter_err:
+    backend_unavailable = mode == "unavailable"
+    if backend_unavailable or filter_err:
         data = {"items": [], "totals": _compute_totals([]), "page": 1, "pages": 1, "total": 0}
     else:
-        data = _select_reestr(request, filters)
+        data = _select_reestr(request, filters, mode=mode, mod=mod)
 
     raw_items = data.get("items") or []
-    rows = [_view_row(item, settings) for item in raw_items]
+    existing_pkg_ids, pkg_by_number = (
+        _package_id_map(request.app.state.db, raw_items) if raw_items else (set(), {})
+    )
+    rows = [
+        _view_row(
+            item,
+            settings,
+            existing_pkg_ids=existing_pkg_ids,
+            pkg_by_number=pkg_by_number,
+            demo_query=demo_query,
+        )
+        for item in raw_items
+    ]
     totals = data.get("totals") or _compute_totals(raw_items)
     totals = dict(totals)
     totals["amount_sum_label"] = money(totals.get("amount_sum") or 0)
@@ -928,21 +1119,27 @@ def _render_reestr(
     offset = (page - 1) * LIST_PAGE_SIZE
 
     def stage_href(code: str) -> str:
-        qs = _build_query(filters, explicit_dates=True, stage=code, page=1)
+        qs = _build_query(filters, explicit_dates=True, demo_query=demo_query, stage=code, page=1)
         return f"/reestr?{qs}" if qs else "/reestr"
 
-    export_qs = _build_query(filters, explicit_dates=True, page=1)
+    # ВАЖНО ДЛЯ S3-6: выгрузка использует те же query-параметры фильтров.
+    export_qs = _build_query(filters, explicit_dates=True, demo_query=demo_query, page=1)
     export_href = f"/reestr/export.xlsx?{export_qs}" if export_qs else "/reestr/export.xlsx"
 
-    prev_qs = _build_query(filters, explicit_dates=True, page=page - 1)
-    next_qs = _build_query(filters, explicit_dates=True, page=page + 1)
+    prev_qs = _build_query(filters, explicit_dates=True, demo_query=demo_query, page=page - 1)
+    next_qs = _build_query(filters, explicit_dates=True, demo_query=demo_query, page=page + 1)
 
     ctx = base_ctx(request, "reestr")
     note_code = request.query_params.get("note", "")
-    if note_code in REESTR_NOTES:
+    if note_code in REESTR_NOTES and not backend_unavailable:
         ctx["note"] = REESTR_NOTES[note_code]
-    if settings_err:
+    if backend_err:
+        ctx["err"] = backend_err
+    elif settings_err:
         ctx["err"] = settings_err
+
+    reestr_reset_href = "/reestr?demo=1" if demo_query else "/reestr"
+    reestr_all_href = "/reestr?date_from=&date_to=&demo=1" if demo_query else "/reestr?date_from=&date_to="
 
     ctx.update({
         "rows": rows,
@@ -954,6 +1151,11 @@ def _render_reestr(
         "reestr_stages": REESTR_STAGES,
         "stage_href": stage_href,
         "export_href": export_href,
+        "demo_mode": mode == "demo",
+        "demo_query": demo_query,
+        "backend_unavailable": backend_unavailable,
+        "reestr_reset_href": reestr_reset_href,
+        "reestr_all_href": reestr_all_href,
         "pager": {
             "page": page,
             "pages": pages,
@@ -967,9 +1169,42 @@ def _render_reestr(
     return templates.TemplateResponse(request, "reestr.html", ctx, status_code=status_code)
 
 
+def _unavailable_reestr_response(request: Request, *, demo_query: bool = False):
+    settings = dict(DEFAULT_SETTINGS)
+    filters, explicit_dates = _extract_filters(request, settings)
+    return _render_reestr(
+        request,
+        settings,
+        filters,
+        explicit_dates,
+        mode="unavailable",
+        mod=None,
+        demo_query=demo_query,
+        status_code=503,
+        backend_err="Реестр заявок не подключён: отсутствует модуль app.reestr или таблица reestr_cases.",
+    )
+
+
+def _unavailable_card_response(request: Request):
+    ctx = base_ctx(request, "reestr")
+    ctx["err"] = "Реестр заявок не подключён: отсутствует модуль app.reestr или таблица reestr_cases."
+    ctx.update({
+        "missing_title": "ATI Delivery · CRM — реестр не подключён",
+        "missing_heading": "Реестр заявок не подключён",
+        "missing_text": "Отсутствует модуль app.reestr или таблица reestr_cases в базе CRM. Для просмотра тестовых данных используйте ?demo=1 или REESTR_DEMO=1.",
+        "missing_back_href": "/reestr",
+        "missing_back_label": "К реестру",
+    })
+    return templates.TemplateResponse(request, "missing.html", ctx, status_code=503)
+
+
 @router.get("/reestr")
 def page_reestr(request: Request):
-    settings = _get_settings(request)
+    mode, mod = _backend_mode(request)
+    demo_query = _demo_query_enabled(request)
+    if mode == "unavailable":
+        return _unavailable_reestr_response(request, demo_query=demo_query)
+    settings = _get_settings(request, mode=mode, mod=mod)
     filters, explicit_dates = _extract_filters(request, settings)
     try:
         _validate_filters(filters)
@@ -979,10 +1214,21 @@ def page_reestr(request: Request):
             settings,
             filters,
             explicit_dates,
+            mode=mode,
+            mod=mod,
+            demo_query=demo_query,
             filter_err=exc.message,
             status_code=exc.status,
         )
-    return _render_reestr(request, settings, filters, explicit_dates)
+    return _render_reestr(
+        request,
+        settings,
+        filters,
+        explicit_dates,
+        mode=mode,
+        mod=mod,
+        demo_query=demo_query,
+    )
 
 
 @router.post("/reestr/settings")
@@ -990,6 +1236,11 @@ async def page_reestr_settings(request: Request):
     form = await request.form()
     check_csrf(request, form.get("csrf"))
     require_admin(request)
+
+    mode, mod = _backend_mode(request, form)
+    demo_query = _demo_query_enabled(request, form)
+    if mode == "unavailable":
+        return _unavailable_reestr_response(request, demo_query=demo_query)
 
     candidate = {
         "close_hour": _form_last(form, "close_hour").strip(),
@@ -1011,7 +1262,7 @@ async def page_reestr_settings(request: Request):
     elif candidate["default_period"] not in {"today", "all"}:
         err = "Неверный период по умолчанию."
 
-    current_settings = _get_settings(request)
+    current_settings = _get_settings(request, mode=mode, mod=mod)
     if err:
         filters, explicit_dates = _extract_filters(request, current_settings)
         return _render_reestr(
@@ -1019,13 +1270,16 @@ async def page_reestr_settings(request: Request):
             current_settings,
             filters,
             explicit_dates,
+            mode=mode,
+            mod=mod,
+            demo_query=demo_query,
             status_code=422,
             settings_form=candidate,
             settings_err=err,
         )
 
     try:
-        _save_settings(request, candidate)
+        _save_settings(request, candidate, mode=mode, mod=mod)
     except ApiError as exc:
         filters, explicit_dates = _extract_filters(request, current_settings)
         return _render_reestr(
@@ -1033,58 +1287,107 @@ async def page_reestr_settings(request: Request):
             current_settings,
             filters,
             explicit_dates,
+            mode=mode,
+            mod=mod,
+            demo_query=demo_query,
             status_code=exc.status,
             settings_form=candidate,
             settings_err=exc.message,
         )
-    return RedirectResponse("/reestr?note=settings", status_code=303)
+    target = "/reestr?note=settings&demo=1" if demo_query else "/reestr?note=settings"
+    return RedirectResponse(target, status_code=303)
 
 
-def _load_card_or_404(request: Request, number: str):
+def _load_card_or_404(
+    request: Request,
+    number: str,
+    *,
+    mode: str,
+    mod,
+    demo_query: bool = False,
+):
     try:
         _, _, canon = canonical_number(number)
-        row, logs = _get_case(request, canon)
+        row, logs = _get_case(request, canon, mode=mode, mod=mod)
     except ApiError:
         return None
-    settings = _get_settings(request)
-    return _view_row(row, settings), [_view_log(entry) for entry in logs]
+    settings = _get_settings(request, mode=mode, mod=mod)
+    existing_pkg_ids, pkg_by_number = _package_id_map(request.app.state.db, [row])
+    item = _view_row(
+        row,
+        settings,
+        existing_pkg_ids=existing_pkg_ids,
+        pkg_by_number=pkg_by_number,
+        demo_query=demo_query,
+    )
+    return item, [_view_log(entry) for entry in logs]
 
 
+def _card_ctx(
+    request: Request,
+    item: dict,
+    logs: list[dict],
+    *,
+    mode: str,
+    demo_query: bool,
+    form_data: dict | None = None,
+    form_version: str | None = None,
+    confirm_delete: bool = False,
+    err: str = "",
+) -> dict:
+    ctx = base_ctx(request, "reestr", current_id=item.get("linked_package_id"))
+    note_code = request.query_params.get("note", "")
+    if note_code in REESTR_NOTES and not err:
+        ctx["note"] = REESTR_NOTES[note_code]
+    if err:
+        ctx["err"] = err
+    ctx.update({
+        "item": item,
+        "form_data": form_data or item,
+        "form_version": item["version"] if form_version is None else form_version,
+        "logs": logs,
+        "confirm_delete": confirm_delete,
+        "demo_mode": mode == "demo",
+        "demo_query": demo_query,
+        "reestr_href": "/reestr?demo=1" if demo_query else "/reestr",
+        "edit_action": f"/reestr/{item['number']}/edit{'?demo=1' if demo_query else ''}",
+        "delete_confirm_href": f"/reestr/{item['number']}/delete{'?demo=1' if demo_query else ''}",
+        "delete_action": f"/reestr/{item['number']}/delete{'?demo=1' if demo_query else ''}",
+    })
+    return ctx
+
+
+# ВАЖНО ДЛЯ S3-6: маршрут @router.get("/reestr/export.xlsx") должен быть
+# объявлен ДО @router.get("/reestr/{number}"), иначе карточка перехватит
+# запрос выгрузки (number="export.xlsx") и вернёт 404.
 @router.get("/reestr/{number}")
 def page_reestr_card(request: Request, number: str):
-    loaded = _load_card_or_404(request, number)
+    mode, mod = _backend_mode(request)
+    demo_query = _demo_query_enabled(request)
+    if mode == "unavailable":
+        return _unavailable_card_response(request)
+    loaded = _load_card_or_404(request, number, mode=mode, mod=mod, demo_query=demo_query)
     if loaded is None:
         ctx = base_ctx(request, "reestr")
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
     item, logs = loaded
-    ctx = base_ctx(request, "reestr", current_id=item.get("package_id"))
-    note_code = request.query_params.get("note", "")
-    if note_code in REESTR_NOTES:
-        ctx["note"] = REESTR_NOTES[note_code]
-    ctx.update({
-        "item": item,
-        "form_data": item,
-        "logs": logs,
-        "confirm_delete": False,
-    })
+    ctx = _card_ctx(request, item, logs, mode=mode, demo_query=demo_query)
     return templates.TemplateResponse(request, "reestr_card.html", ctx)
 
 
 @router.get("/reestr/{number}/delete")
 def page_reestr_delete_confirm(request: Request, number: str):
     require_admin(request)
-    loaded = _load_card_or_404(request, number)
+    mode, mod = _backend_mode(request)
+    demo_query = _demo_query_enabled(request)
+    if mode == "unavailable":
+        return _unavailable_card_response(request)
+    loaded = _load_card_or_404(request, number, mode=mode, mod=mod, demo_query=demo_query)
     if loaded is None:
         ctx = base_ctx(request, "reestr")
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
     item, logs = loaded
-    ctx = base_ctx(request, "reestr", current_id=item.get("package_id"))
-    ctx.update({
-        "item": item,
-        "form_data": item,
-        "logs": logs,
-        "confirm_delete": True,
-    })
+    ctx = _card_ctx(request, item, logs, mode=mode, demo_query=demo_query, confirm_delete=True)
     return templates.TemplateResponse(request, "reestr_card.html", ctx)
 
 
@@ -1139,43 +1442,67 @@ async def page_reestr_edit(request: Request, number: str):
     check_csrf(request, form.get("csrf"))
     require_writer(request)
 
-    loaded = _load_card_or_404(request, number)
+    mode, mod = _backend_mode(request, form)
+    demo_query = _demo_query_enabled(request, form)
+    if mode == "unavailable":
+        return _unavailable_card_response(request)
+
+    loaded = _load_card_or_404(request, number, mode=mode, mod=mod, demo_query=demo_query)
     if loaded is None:
         ctx = base_ctx(request, "reestr")
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
     item, logs = loaded
 
+    submitted_version = (
+        _form_last(form, "updated_at")
+        or _form_last(form, "version")
+        or _form_last(form, "expected_version")
+    ).strip()
+
     parsed, raw_form, err = _parse_edit_form(form)
     if err:
-        ctx = base_ctx(request, "reestr", current_id=item.get("package_id"))
-        ctx["err"] = err
-        ctx.update({
-            "item": item,
-            "form_data": {**item, **raw_form},
-            "logs": logs,
-            "confirm_delete": False,
-        })
+        ctx = _card_ctx(
+            request,
+            item,
+            logs,
+            mode=mode,
+            demo_query=demo_query,
+            form_data={**item, **raw_form},
+            form_version=submitted_version or item["version"],
+            err=err,
+        )
         return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=422)
 
-    changed_fields = {
-        key: val for key, val in parsed.items()
-        if item.get(key) != val
-    }
     try:
-        if changed_fields:
-            _update_case(request, item["number"], changed_fields, actor_name(request))
+        _save_case_edit(
+            request,
+            item["number"],
+            parsed,
+            actor_name(request),
+            expected_version=submitted_version,
+            mode=mode,
+            mod=mod,
+        )
     except ApiError as exc:
-        ctx = base_ctx(request, "reestr", current_id=item.get("package_id"))
-        ctx["err"] = exc.message
-        ctx.update({
-            "item": item,
-            "form_data": {**item, **raw_form},
-            "logs": logs,
-            "confirm_delete": False,
-        })
+        if exc.status == 404:
+            ctx = base_ctx(request, "reestr")
+            return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+        fresh = _load_card_or_404(request, item["number"], mode=mode, mod=mod, demo_query=demo_query)
+        fresh_item, fresh_logs = fresh if fresh is not None else (item, logs)
+        ctx = _card_ctx(
+            request,
+            fresh_item,
+            fresh_logs,
+            mode=mode,
+            demo_query=demo_query,
+            form_data={**fresh_item, **raw_form},
+            form_version=submitted_version or fresh_item["version"],
+            err=exc.message,
+        )
         return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=exc.status)
 
-    return RedirectResponse(f"/reestr/{item['number']}?note=saved", status_code=303)
+    suffix = "note=saved&demo=1" if demo_query else "note=saved"
+    return RedirectResponse(f"/reestr/{item['number']}?{suffix}", status_code=303)
 
 
 @router.post("/reestr/{number}/delete")
@@ -1184,13 +1511,19 @@ async def page_reestr_delete(request: Request, number: str):
     check_csrf(request, form.get("csrf"))
     require_admin(request)
 
+    mode, mod = _backend_mode(request, form)
+    demo_query = _demo_query_enabled(request, form)
+    if mode == "unavailable":
+        return _unavailable_card_response(request)
+
     try:
         _, _, canon = canonical_number(number)
-        _delete_case(request, canon, actor_name(request))
+        _delete_case(request, canon, actor_name(request), mode=mode, mod=mod)
     except ApiError as exc:
         if exc.status == 404:
             ctx = base_ctx(request, "reestr")
             return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
         raise
 
-    return RedirectResponse("/reestr?note=deleted", status_code=303)
+    suffix = "note=deleted&demo=1" if demo_query else "note=deleted"
+    return RedirectResponse(f"/reestr?{suffix}", status_code=303)
