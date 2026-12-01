@@ -146,6 +146,7 @@ SETTINGS_LABELS = {
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HOUR_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_EDIT_TOKEN_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 REESTR_NOTES = {
     "saved": "Сохранено.",
@@ -691,7 +692,7 @@ def _make_edit_token(row: dict) -> str:
 
 
 def _verify_edit_token(row: dict, token: str) -> bool:
-    if not token or not isinstance(token, str):
+    if not isinstance(token, str) or not token.isascii() or _EDIT_TOKEN_RE.fullmatch(token) is None:
         return False
     expected = _make_edit_token(row)
     return hmac.compare_digest(expected, token)
@@ -1517,16 +1518,14 @@ def _parse_edit_form(form) -> tuple[dict, dict, str]:
         parsed["f09_amount_rub"] = None
     else:
         cleaned = raw_amt.replace(" ", "").replace("\u00a0", "").replace("₽", "")
-        if not re.fullmatch(r"\d+", cleaned):
+        if not re.fullmatch(r"[0-9]+", cleaned):
             if not err:
                 err = "Сумма должна быть целым неотрицательным числом."
+        elif len(cleaned.lstrip("0") or "0") > 9 or int(cleaned) > 100_000_000:
+            if not err:
+                err = "Сумма слишком велика (максимум 100 000 000 ₽)."
         else:
-            amt_num = int(cleaned)
-            if amt_num > 100_000_000:
-                if not err:
-                    err = "Сумма слишком велика (максимум 100 000 000 ₽)."
-            else:
-                parsed["f09_amount_rub"] = amt_num
+            parsed["f09_amount_rub"] = int(cleaned)
 
     tn_val = 1 if _form_last(form, "f17_tn_sent").strip() in {"1", "on", "true", "yes"} else 0
     raw_form["f17_tn_sent"] = tn_val
@@ -1552,10 +1551,22 @@ async def page_reestr_edit(request: Request, number: str):
     item, logs = loaded
 
     submitted_token = _form_last(form, "edit_token").strip()
-
     parsed, raw_form, err = _parse_edit_form(form)
+
+    if not _verify_edit_token(item, submitted_token):
+        ctx = _card_ctx(
+            request,
+            item,
+            logs,
+            mode=mode,
+            demo_query=demo_query,
+            conflict=True,
+            conflict_diffs=_conflict_diffs(item, parsed, raw_form),
+            err="Дело изменено, обновите страницу.",
+        )
+        return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=409)
+
     if err:
-        kept_token = submitted_token if _verify_edit_token(item, submitted_token) else ""
         ctx = _card_ctx(
             request,
             item,
@@ -1563,7 +1574,7 @@ async def page_reestr_edit(request: Request, number: str):
             mode=mode,
             demo_query=demo_query,
             form_data={**item, **raw_form},
-            edit_token=kept_token,
+            edit_token=submitted_token,
             err=err,
         )
         return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=422)

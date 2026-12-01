@@ -337,14 +337,41 @@ def test_reestr_optimistic_lock_two_cards_demo(client, monkeypatch):
         assert attempt.status_code == 409
         _assert_no_conflict_resubmit_form(attempt.text, t2, t_fresh)
 
-    # 422 без токена или с устаревшим токеном не подставляет свежий токен в скрытое поле
-    bad_no_tok = client.post(
+    # Отсутствующий или устаревший токен даже при ошибке валидации поля -> 409 (не 422), данные не меняются
+    for bad_tok_extra in (
+        {"edit_token": ""},
+        {},
+        {"edit_token": t2},
+        {**guessed, "edit_token": t2},
+    ):
+        bad_tok_invalid_field = client.post(
+            "/reestr/Д-2026-0901/edit",
+            data={
+                **base_fields,
+                **bad_tok_extra,
+                "f01_order_no": "Т-101-СЛОМАНО",
+                "f09_amount_rub": "нечисло",
+            },
+        )
+        assert bad_tok_invalid_field.status_code == 409
+        _assert_no_conflict_resubmit_form(bad_tok_invalid_field.text, t2, t_fresh)
+
+    # Не-ASCII / битый формат токена -> 409 (не 500 TypeError)
+    for broken_tok in ("я" * 64, "0" * 63 + "я", "битый-токен", "A" * 64):
+        bad_fmt = client.post(
+            "/reestr/Д-2026-0901/edit",
+            data={**base_fields, "edit_token": broken_tok, "f01_order_no": "Т-101-БИТЫЙ"},
+        )
+        assert bad_fmt.status_code == 409
+        _assert_no_conflict_resubmit_form(bad_fmt.text, t_fresh)
+
+    # С валидным токеном ошибка валидации даёт 422 и сохраняет токен для исправления
+    bad_valid_tok = client.post(
         "/reestr/Д-2026-0901/edit",
-        data={**base_fields, **guessed, "edit_token": t2, "f09_amount_rub": "нечисло"},
+        data={**base_fields, "edit_token": t_fresh, "f09_amount_rub": "нечисло"},
     )
-    assert bad_no_tok.status_code == 422
-    assert _extract_edit_token(bad_no_tok.text) == ""
-    assert t_fresh not in bad_no_tok.text
+    assert bad_valid_tok.status_code == 422
+    assert _extract_edit_token(bad_valid_tok.text) == t_fresh
 
     # Запись не затёрлась
     fresh = client.get("/reestr/Д-2026-0901")
@@ -904,3 +931,113 @@ def test_reestr_edit_token_invalidated_after_process_restart(tmp_path, monkeypat
     assert row_after["version"] == 2
     assert row_after["f01_order_no"] == "Т-777-НОВЫЙ-ПРОЦЕСС"
     assert row_after["f09_amount_rub"] == 111000
+
+
+def test_reestr_missing_or_stale_token_with_invalid_field_returns_409(client, monkeypatch):
+    _setup_sqlite_reestr(client, monkeypatch)
+
+    card1 = client.get("/reestr/Д-2026-0777")
+    assert card1.status_code == 200
+    t1 = _extract_edit_token(card1.text)
+    token = client.cookies["delo_csrf"]
+
+    base = {
+        "csrf": token,
+        "f01_order_no": "Т-777",
+        "f02_order_date": "2026-12-01",
+        "f03_customer": "ООО Реальный БД",
+        "f09_amount_rub": "100000",
+    }
+
+    # Сохраняем первую правку, чтобы t1 стал устаревшим
+    save1 = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**base, "edit_token": t1, "f09_amount_rub": "200000"},
+        follow_redirects=True,
+    )
+    assert save1.status_code == 200
+    t2 = _extract_edit_token(save1.text)
+    assert t2 != t1
+
+    # 1. Отсутствующий токен + невалидное поле -> 409, данные не меняются
+    for missing_extra in ({}, {"edit_token": ""}):
+        r_missing = client.post(
+            "/reestr/Д-2026-0777/edit",
+            data={
+                **base,
+                **missing_extra,
+                "f01_order_no": "Т-777-НЕ-ДОЛЖНО-СОХРАНИТЬСЯ",
+                "f02_order_date": "2026-99-99",
+                "f09_amount_rub": "нечисло",
+            },
+        )
+        assert r_missing.status_code == 409
+        _assert_no_conflict_resubmit_form(r_missing.text, t1, t2)
+
+    # 2. Устаревший токен + невалидное поле -> 409, данные не меняются
+    r_stale = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={
+            **base,
+            "edit_token": t1,
+            "f01_order_no": "Т-777-УСТАРЕВШИЙ-ТОКЕН",
+            "f09_amount_rub": "9" * 5000,
+        },
+    )
+    assert r_stale.status_code == 409
+    _assert_no_conflict_resubmit_form(r_stale.text, t1, t2)
+
+    row = client.app.state.db.one(
+        "SELECT version, f01_order_no, f02_order_date, f09_amount_rub FROM reestr_cases WHERE number = 'Д-2026-0777'"
+    )
+    assert row["version"] == 2
+    assert row["f01_order_no"] == "Т-777"
+    assert row["f02_order_date"] == "2026-12-01"
+    assert row["f09_amount_rub"] == 200000
+
+
+def test_reestr_non_ascii_or_malformed_token_returns_409(client, monkeypatch):
+    _setup_sqlite_reestr(client, monkeypatch)
+
+    card = client.get("/reestr/Д-2026-0777")
+    assert card.status_code == 200
+    valid_token = _extract_edit_token(card.text)
+    token = client.cookies["delo_csrf"]
+
+    base = {
+        "csrf": token,
+        "f01_order_no": "Т-777-ПОДМЕНА",
+        "f02_order_date": "2026-12-01",
+        "f03_customer": "ООО Реальный БД",
+        "f09_amount_rub": "555000",
+    }
+
+    for bad_token in (
+        "я" * 64,
+        "0" * 63 + "я",
+        "токен-с-кириллицей",
+        "deadbeef",
+        "G" * 64,
+        "0" * 64 + "a",
+    ):
+        r_edit = client.post(
+            "/reestr/Д-2026-0777/edit",
+            data={**base, "edit_token": bad_token},
+        )
+        assert r_edit.status_code == 409
+        _assert_no_conflict_resubmit_form(r_edit.text, valid_token)
+
+        r_del = client.post(
+            "/reestr/Д-2026-0777/delete",
+            data={"csrf": token, "confirm": "yes", "edit_token": bad_token},
+        )
+        assert r_del.status_code == 409
+        _assert_no_conflict_resubmit_form(r_del.text, valid_token)
+
+    row = client.app.state.db.one(
+        "SELECT version, f01_order_no, f09_amount_rub, deleted_at FROM reestr_cases WHERE number = 'Д-2026-0777'"
+    )
+    assert row["version"] == 1
+    assert row["f01_order_no"] == "Т-777"
+    assert row["f09_amount_rub"] == 100000
+    assert row["deleted_at"] == ""
