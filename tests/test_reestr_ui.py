@@ -16,9 +16,17 @@ def _assert_no_js_or_inline_style(html: str) -> None:
 
 
 def _extract_hidden_version(html: str) -> str:
-    m = re.search(r'<input type="hidden" name="updated_at" value="([^"]*)"', html)
-    assert m, "hidden input updated_at not found in edit form"
+    m = re.search(r'<input type="hidden" name="version" value="([^"]*)"', html)
+    assert m, "hidden input version not found in edit form"
     return m.group(1)
+
+
+def _assert_no_conflict_resubmit_form(html: str) -> None:
+    assert 'name="version"' not in html
+    assert 'name="updated_at"' not in html
+    assert 'name="expected_version"' not in html
+    assert "/edit" not in html
+    assert ">Сохранить<" not in html
 
 
 def _basic_client(tmp_path, monkeypatch, *, demo: bool = True) -> TestClient:
@@ -187,7 +195,7 @@ def test_reestr_card_edit_writes_log_and_updates_table(client, monkeypatch):
         "/reestr/Д-2026-0901/edit",
         data={
             "csrf": token,
-            "updated_at": version,
+            "version": version,
             "f01_order_no": "Т-101",
             "f02_order_date": "2026-12-01",
             "f03_customer": "ООО Тестовый заказчик",
@@ -202,7 +210,7 @@ def test_reestr_card_edit_writes_log_and_updates_table(client, monkeypatch):
         "/reestr/Д-2026-0901/edit",
         data={
             "csrf": token,
-            "updated_at": version,
+            "version": version,
             "f01_order_no": "Т-101-ПРАВКА",
             "f02_order_date": "2026-12-01",
             "f03_customer": "ООО Тестовый заказчик",
@@ -269,36 +277,67 @@ def test_reestr_optimistic_lock_two_cards_demo(client, monkeypatch):
     # Первая карточка сохраняет новую сумму 250000
     save1 = client.post(
         "/reestr/Д-2026-0901/edit",
-        data={**base_fields, "updated_at": v1, "f09_amount_rub": "250000"},
+        data={**base_fields, "version": v1, "f09_amount_rub": "250000"},
         follow_redirects=True,
     )
     assert save1.status_code == 200
     assert 'value="250000"' in save1.text
+    assert _extract_hidden_version(save1.text) == "2"
 
     # Вторая (устаревшая) форма меняет только номер заявки и несёт старую сумму 120000 и старую версию v2
     save2 = client.post(
         "/reestr/Д-2026-0901/edit",
-        data={**base_fields, "updated_at": v2, "f01_order_no": "Т-101-СТАРАЯ-ФОРМА"},
+        data={**base_fields, "version": v2, "f01_order_no": "Т-101-СТАРАЯ-ФОРМА"},
     )
     assert save2.status_code == 409
+    _assert_no_js_or_inline_style(save2.text)
     assert "дело изменено, обновите страницу" in save2.text.lower()
+    assert "конфликт версий" in save2.text.lower()
+    _assert_no_conflict_resubmit_form(save2.text)
+    assert "250 000" in save2.text or "250\u00a0000" in save2.text
+    assert "Т-101-СТАРАЯ-ФОРМА" in save2.text  # показано только в таблице сравнения как несохранённое
+
+    # Повторная отправка устаревшей карточки (ни со старой версией, ни без версии) не меняет данные
+    retry_stale = client.post(
+        "/reestr/Д-2026-0901/edit",
+        data={**base_fields, "version": v2, "f01_order_no": "Т-101-СТАРАЯ-ФОРМА"},
+    )
+    assert retry_stale.status_code == 409
+    _assert_no_conflict_resubmit_form(retry_stale.text)
+
+    retry_no_ver = client.post(
+        "/reestr/Д-2026-0901/edit",
+        data={**base_fields, "f01_order_no": "Т-101-БЕЗ-ВЕРСИИ"},
+    )
+    assert retry_no_ver.status_code == 409
+    _assert_no_conflict_resubmit_form(retry_no_ver.text)
+
+    # 422 без версии также не подставляет свежую версию в скрытое поле
+    bad_no_ver = client.post(
+        "/reestr/Д-2026-0901/edit",
+        data={**base_fields, "f09_amount_rub": "нечисло"},
+    )
+    assert bad_no_ver.status_code == 422
+    assert _extract_hidden_version(bad_no_ver.text) == ""
 
     # Проверяем, что запись не затёрлась и ни сумма, ни номер заявки из устаревшей формы не записались
     fresh = client.get("/reestr/Д-2026-0901")
     assert fresh.status_code == 200
+    assert _extract_hidden_version(fresh.text) == "2"
     assert 'value="250000"' in fresh.text
     assert 'value="Т-101"' in fresh.text
     assert "Т-101-СТАРАЯ-ФОРМА" not in fresh.text
+    assert "Т-101-БЕЗ-ВЕРСИИ" not in fresh.text
 
 
-def test_reestr_optimistic_lock_two_cards_sqlite_tx(client, monkeypatch):
-    # Проверяем ту же блокировку в реальной SQLite-транзакции поверх app.reestr + reestr_cases
+def _setup_sqlite_reestr(client, monkeypatch) -> None:
     with client.app.state.db.lock:
         client.app.state.db.conn.executescript("""
             CREATE TABLE reestr_cases (
                 id INTEGER PRIMARY KEY,
                 package_id INTEGER,
                 number TEXT NOT NULL UNIQUE,
+                version INTEGER NOT NULL DEFAULT 1,
                 f01_order_no TEXT NOT NULL DEFAULT '',
                 f02_order_date TEXT NOT NULL DEFAULT '',
                 f03_customer TEXT NOT NULL DEFAULT '',
@@ -346,10 +385,10 @@ def test_reestr_optimistic_lock_two_cards_sqlite_tx(client, monkeypatch):
                 value TEXT NOT NULL
             );
             INSERT INTO reestr_cases (
-                number, f01_order_no, f02_order_date, f03_customer, f09_amount_rub,
+                number, version, f01_order_no, f02_order_date, f03_customer, f09_amount_rub,
                 reestr_stage, received_at, last_change_at, created_at, updated_at
             ) VALUES (
-                'Д-2026-0777', 'Т-777', '2026-12-01', 'ООО Реальный БД', 100000,
+                'Д-2026-0777', 1, 'Т-777', '2026-12-01', 'ООО Реальный БД', 100000,
                 'v_puti', '2026-12-01T10:00:00+03:00', '2026-12-01T10:00:00+03:00',
                 '2026-12-01T10:00:00+03:00', '2026-12-01T10:00:00+03:00'
             );
@@ -380,11 +419,17 @@ def test_reestr_optimistic_lock_two_cards_sqlite_tx(client, monkeypatch):
     fake_reestr.upsert_reestr = upsert_reestr
     monkeypatch.setitem(sys.modules, "app.reestr", fake_reestr)
 
+
+def test_reestr_optimistic_lock_two_cards_sqlite_tx(client, monkeypatch):
+    # Проверяем ту же блокировку в реальной SQLite-транзакции поверх app.reestr + reestr_cases
+    _setup_sqlite_reestr(client, monkeypatch)
+
     card1 = client.get("/reestr/Д-2026-0777")
     card2 = client.get("/reestr/Д-2026-0777")
     assert card1.status_code == 200 and card2.status_code == 200
     v1 = _extract_hidden_version(card1.text)
     v2 = _extract_hidden_version(card2.text)
+    assert v1 == v2 == "1"
 
     token = client.cookies["delo_csrf"]
     base_fields = {
@@ -410,22 +455,161 @@ def test_reestr_optimistic_lock_two_cards_sqlite_tx(client, monkeypatch):
 
     r1 = client.post(
         "/reestr/Д-2026-0777/edit",
-        data={**base_fields, "updated_at": v1, "f09_amount_rub": "333000"},
+        data={**base_fields, "version": v1, "f09_amount_rub": "333000"},
         follow_redirects=True,
     )
     assert r1.status_code == 200
     assert 'value="333000"' in r1.text
+    assert _extract_hidden_version(r1.text) == "2"
 
     r2 = client.post(
         "/reestr/Д-2026-0777/edit",
-        data={**base_fields, "updated_at": v2, "f01_order_no": "Т-777-ЗАТИРКА"},
+        data={**base_fields, "version": v2, "f01_order_no": "Т-777-ЗАТИРКА"},
     )
     assert r2.status_code == 409
     assert "дело изменено, обновите страницу" in r2.text.lower()
+    _assert_no_conflict_resubmit_form(r2.text)
 
-    row = client.app.state.db.one("SELECT f01_order_no, f09_amount_rub FROM reestr_cases WHERE number = 'Д-2026-0777'")
+    # Повторное сохранение из устаревшей формы (или без версии) не меняет данные в БД
+    r2_retry = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**base_fields, "version": v2, "f01_order_no": "Т-777-ЗАТИРКА"},
+    )
+    assert r2_retry.status_code == 409
+    _assert_no_conflict_resubmit_form(r2_retry.text)
+
+    r2_no_ver = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**base_fields, "f01_order_no": "Т-777-БЕЗ-ВЕРСИИ"},
+    )
+    assert r2_no_ver.status_code == 409
+    _assert_no_conflict_resubmit_form(r2_no_ver.text)
+
+    row = client.app.state.db.one("SELECT version, f01_order_no, f09_amount_rub FROM reestr_cases WHERE number = 'Д-2026-0777'")
+    assert row["version"] == 2
     assert row["f09_amount_rub"] == 333000
     assert row["f01_order_no"] == "Т-777"
+
+
+def test_reestr_two_edits_same_second_185959_no_timestamp_shift(client, monkeypatch):
+    from datetime import datetime
+    import app.reestr_ui as reestr_ui
+
+    fixed_dt = datetime(2026, 12, 1, 18, 59, 59, tzinfo=reestr_ui.MSK)
+    expected_iso = "2026-12-01T18:59:59+03:00"
+    monkeypatch.setattr(reestr_ui, "now_msk", lambda: fixed_dt)
+
+    # 1. Демо-режим: две правки подряд в 18:59:59
+    monkeypatch.setenv("REESTR_DEMO", "1")
+    card = client.get("/reestr/Д-2026-0901")
+    assert card.status_code == 200
+    v1 = _extract_hidden_version(card.text)
+    assert v1 == "1"
+
+    token = client.cookies["delo_csrf"]
+    demo_base = {
+        "csrf": token,
+        "f01_order_no": "Т-101",
+        "f02_order_date": "2026-12-01",
+        "f03_customer": "ООО Тестовый заказчик",
+        "f04_customer_inn": "",
+        "f05_customer_addr": "",
+        "f06_route": "Город А -> Город Б",
+        "f07_driver": "Иванов Тест",
+        "f08_vehicle": "А000АА21",
+        "f09_amount_rub": "120000",
+        "f10_payment": "10 б/д по оригиналам",
+        "f11_postal_addr": "",
+        "f12_ext_id": "ATI-9001",
+        "f13_carrier": "ООО Тест-Перевозчик",
+        "f14_carrier_inn": "0000000000",
+        "f15_our_order_no": "Д-2026-0901",
+        "f15_our_order_date": "2026-12-01",
+        "f16_requests": "Тент, боковая погрузка",
+    }
+
+    e1 = client.post(
+        "/reestr/Д-2026-0901/edit",
+        data={**demo_base, "version": v1, "f09_amount_rub": "210000"},
+        follow_redirects=True,
+    )
+    assert e1.status_code == 200
+    v2 = _extract_hidden_version(e1.text)
+    assert v2 == "2"
+
+    e2 = client.post(
+        "/reestr/Д-2026-0901/edit",
+        data={**demo_base, "version": v2, "f09_amount_rub": "210000", "f01_order_no": "Т-185959"},
+        follow_redirects=True,
+    )
+    assert e2.status_code == 200
+    v3 = _extract_hidden_version(e2.text)
+    assert v3 == "3"
+
+    store = client.app.state.reestr_stub
+    demo_row = next(r for r in store.rows if r["number"] == "Д-2026-0901")
+    assert demo_row["version"] == 3
+    assert demo_row["last_change_at"] == expected_iso
+    assert demo_row["updated_at"] == expected_iso
+    demo_manual_logs = [l for l in store.logs if l["number"] == "Д-2026-0901" and l["via"] == "manual"]
+    assert len(demo_manual_logs) == 2
+    assert all(l["at"] == expected_iso for l in demo_manual_logs)
+
+    # 2. SQLite-режим: две правки подряд в 18:59:59
+    _setup_sqlite_reestr(client, monkeypatch)
+    db_card = client.get("/reestr/Д-2026-0777")
+    assert db_card.status_code == 200
+    dv1 = _extract_hidden_version(db_card.text)
+    assert dv1 == "1"
+
+    db_base = {
+        "csrf": token,
+        "f01_order_no": "Т-777",
+        "f02_order_date": "2026-12-01",
+        "f03_customer": "ООО Реальный БД",
+        "f04_customer_inn": "",
+        "f05_customer_addr": "",
+        "f06_route": "",
+        "f07_driver": "",
+        "f08_vehicle": "",
+        "f09_amount_rub": "100000",
+        "f10_payment": "",
+        "f11_postal_addr": "",
+        "f12_ext_id": "",
+        "f13_carrier": "",
+        "f14_carrier_inn": "",
+        "f15_our_order_no": "",
+        "f15_our_order_date": "",
+        "f16_requests": "",
+    }
+
+    de1 = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**db_base, "version": dv1, "f09_amount_rub": "222000"},
+        follow_redirects=True,
+    )
+    assert de1.status_code == 200
+    dv2 = _extract_hidden_version(de1.text)
+    assert dv2 == "2"
+
+    de2 = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**db_base, "version": dv2, "f09_amount_rub": "222000", "f01_order_no": "Т-777-185959"},
+        follow_redirects=True,
+    )
+    assert de2.status_code == 200
+    dv3 = _extract_hidden_version(de2.text)
+    assert dv3 == "3"
+
+    db_row = client.app.state.db.one(
+        "SELECT version, last_change_at, updated_at FROM reestr_cases WHERE number = 'Д-2026-0777'"
+    )
+    assert db_row["version"] == 3
+    assert db_row["last_change_at"] == expected_iso
+    assert db_row["updated_at"] == expected_iso
+    db_logs = client.app.state.db.q("SELECT at FROM reestr_log WHERE number = 'Д-2026-0777'")
+    assert len(db_logs) == 2
+    assert all(entry["at"] == expected_iso for entry in db_logs)
 
 
 def test_reestr_roles_csrf_delete_and_settings(tmp_path, monkeypatch):

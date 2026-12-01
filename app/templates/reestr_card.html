@@ -49,13 +49,47 @@
 </div>
 {% endif %}
 
+{% if conflict %}
+<div class="card warn" role="region" aria-label="Конфликт версий">
+  <h2>Конфликт версий: изменения не сохранены</h2>
+  <p class="mut">Пока вы редактировали карточку, запись уже обновили. Чтобы не затереть чужую правку, повторное сохранение из устаревшей формы отключено.</p>
+  {% if conflict_diffs %}
+  <div class="table-wrap" tabindex="0" role="region" aria-labelledby="conflict-caption">
+    <table>
+      <caption id="conflict-caption" class="vh">Отличия между текущей записью и отправленными данными</caption>
+      <thead>
+        <tr>
+          <th>Поле</th>
+          <th>Сейчас в базе</th>
+          <th>Вы пытались сохранить</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for diff in conflict_diffs %}
+        <tr>
+          <td data-label="Поле">{{ diff.label }}</td>
+          <td data-label="Сейчас в базе"><b>{{ diff.current }}</b></td>
+          <td data-label="Вы пытались сохранить" class="reestr-diff">{{ diff.submitted }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  <div class="haul">
+    <a class="btn" href="{{ item.card_href }}">Открыть актуальную карточку</a>
+    <a class="btn ghost" href="{{ reestr_href }}">Назад к реестру</a>
+  </div>
+</div>
+{% endif %}
+
 <div class="card">
-  {% if can_write %}
+  {% if can_write and not conflict %}
   <h2>Править поля реестра (1–17)</h2>
   <p class="mut">Поля, сохранённые вручную, защищены от перезаписи роботом. Каждое изменение фиксируется в журнале.</p>
   <form method="post" action="{{ edit_action }}">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <input type="hidden" name="updated_at" value="{{ form_version }}">
+    <input type="hidden" name="version" value="{{ form_version }}">
     {% if demo_query %}<input type="hidden" name="demo" value="1">{% endif %}
     <div class="fields">
       <div class="field">
@@ -140,8 +174,10 @@
     </div>
   </form>
   {% else %}
-  <h2>Поля реестра (1–17)</h2>
+  <h2>{% if conflict %}Актуальные поля реестра (1–17){% else %}Поля реестра (1–17){% endif %}</h2>
+  {% if not conflict %}
   <p class="mut">Режим только просмотра: редактирование доступно диспетчеру и администратору.</p>
+  {% endif %}
   <dl class="profile">
     <dt>1. Номер заявки заказчика</dt><dd>{{ item.f01_order_no or 'не разобрано' }}</dd>
     <dt>2. Дата заявки заказчика</dt><dd>{{ item.f02_order_date_label or 'не разобрано' }}</dd>
