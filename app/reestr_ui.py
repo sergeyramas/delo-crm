@@ -1,0 +1,1196 @@
+"""Экран «Реестр заявок» и карточка правки строки (S3-5).
+
+Без JavaScript (CSP script-src 'none'). Работает поверх app.reestr, когда
+бэкенд-модуль и таблицы S3-2/S3-4/S3-7 готовы, и на выдуманных заглушках
+(раздел 6.3 спеки), пока серверная часть пишется параллельно.
+"""
+
+from __future__ import annotations
+
+import importlib
+import inspect
+import json
+import re
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Request
+from fastapi.responses import RedirectResponse
+
+from app.domain import LIST_PAGE_SIZE, money
+from app.logic import ApiError, canonical_number
+from app.ui import (
+    _form_last,
+    _page_num,
+    actor_name,
+    base_ctx,
+    check_csrf,
+    require_admin,
+    require_writer,
+    templates,
+)
+
+router = APIRouter()
+
+MSK = timezone(timedelta(hours=3))
+
+REESTR_STAGES: list[dict[str, str]] = [
+    {"code": "prinyata", "label": "Принята"},
+    {"code": "podpisana", "label": "Подписана"},
+    {"code": "otpravlena", "label": "Отправлена заказчику"},
+    {"code": "zerkalo", "label": "Зеркало перевозчику"},
+    {"code": "v_puti", "label": "В пути"},
+    {"code": "vygruzhen", "label": "Выгружен"},
+    {"code": "tn_otpravleny", "label": "ТН отправлены"},
+    {"code": "arhiv", "label": "Архив"},
+    {"code": "otkaz", "label": "Отказ"},
+]
+STAGE_LABEL = {item["code"]: item["label"] for item in REESTR_STAGES}
+
+DEFAULT_SETTINGS: dict[str, str] = {
+    "close_hour": "19:00",
+    "id_source": "case_number",
+    "pair_mode_customer": "split",
+    "pair_mode_ours": "joined",
+    "default_period": "today",
+}
+
+TEXT_FIELDS = (
+    "f01_order_no",
+    "f03_customer",
+    "f04_customer_inn",
+    "f05_customer_addr",
+    "f06_route",
+    "f07_driver",
+    "f08_vehicle",
+    "f10_payment",
+    "f11_postal_addr",
+    "f12_ext_id",
+    "f13_carrier",
+    "f14_carrier_inn",
+    "f15_our_order_no",
+    "f16_requests",
+)
+
+ALL_EDIT_FIELDS = (
+    "f01_order_no",
+    "f02_order_date",
+    "f03_customer",
+    "f04_customer_inn",
+    "f05_customer_addr",
+    "f06_route",
+    "f07_driver",
+    "f08_vehicle",
+    "f09_amount_rub",
+    "f10_payment",
+    "f11_postal_addr",
+    "f12_ext_id",
+    "f13_carrier",
+    "f14_carrier_inn",
+    "f15_our_order_no",
+    "f15_our_order_date",
+    "f16_requests",
+    "f17_tn_sent",
+)
+
+FIELD_LABELS: dict[str, str] = {
+    "f01_order_no": "1. Номер заявки заказчика",
+    "f02_order_date": "2. Дата заявки заказчика",
+    "f03_customer": "3. Организация (заказчик)",
+    "f04_customer_inn": "4. ИНН заказчика",
+    "f05_customer_addr": "5. Юридический адрес",
+    "f06_route": "6. Маршрут",
+    "f07_driver": "7. Водитель",
+    "f08_vehicle": "8. Авто",
+    "f09_amount_rub": "9. Сумма",
+    "f10_payment": "10. Сроки / форма оплаты",
+    "f11_postal_addr": "11. Почтовый адрес",
+    "f12_ext_id": "12. id",
+    "f13_carrier": "13. Перевозчик",
+    "f14_carrier_inn": "14. ИНН перевозчика",
+    "f15_our_order_no": "15. Номер нашей заявки",
+    "f15_our_order_date": "15. Дата нашей заявки",
+    "f16_requests": "16. Просьбы заказчика",
+    "f17_tn_sent": "17. ТН отправлены",
+    "_create": "Создание записи",
+    "_stage": "Стадия реестра",
+    "_delete": "Удаление из реестра",
+}
+
+SETTINGS_LABELS = {
+    "id_source": (
+        ("case_number", "Номер дела (Д-ГГГГ-NNNN)"),
+        ("ext_id", "Внешний id (поле 12)"),
+        ("manual", "Значение поля 12 как есть"),
+    ),
+    "pair_mode_customer": (
+        ("split", "Раздельно (колонки 1 и 2)"),
+        ("joined", "Одна колонка «№ от дата»"),
+    ),
+    "pair_mode_ours": (
+        ("joined", "Одна колонка «№ от дата»"),
+        ("split", "Раздельно (две колонки)"),
+    ),
+    "default_period": (
+        ("today", "Текущий день (МСК)"),
+        ("all", "Все даты"),
+    ),
+}
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_HOUR_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+REESTR_NOTES = {
+    "saved": "Сохранено.",
+    "deleted": "Запись скрыта из реестра (мягкое удаление).",
+    "settings": "Настройки реестра сохранены.",
+}
+
+
+def now_msk() -> datetime:
+    return datetime.now(MSK).replace(microsecond=0)
+
+
+def now_msk_iso() -> str:
+    return now_msk().isoformat(timespec="seconds")
+
+
+def today_msk() -> str:
+    return now_msk().date().isoformat()
+
+
+def _parse_json_list(raw) -> list[str]:
+    if isinstance(raw, (list, tuple, set)):
+        return [str(x) for x in raw]
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return [str(x) for x in parsed] if isinstance(parsed, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+def _fmt_msk_dt(raw: str) -> str:
+    if not raw:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(MSK)
+        return dt.strftime("%d.%m %H:%M")
+    except ValueError:
+        return raw
+
+
+def _fmt_date_ru(ymd: str) -> str:
+    if not ymd or not _DATE_RE.fullmatch(ymd):
+        return ymd or ""
+    y, m, d = ymd.split("-")
+    return f"{d}.{m}.{y}"
+
+
+def _derive_stage(crm_stage: str, mirror_sent_at: str, tn_sent: int) -> str:
+    if crm_stage == "otkaz":
+        return "otkaz"
+    if crm_stage == "originaly":
+        return "arhiv"
+    if int(tn_sent or 0) == 1:
+        return "tn_otpravleny"
+    if crm_stage == "dostavlen":
+        return "vygruzhen"
+    if crm_stage == "v_puti":
+        return "v_puti"
+    if mirror_sent_at:
+        return "zerkalo"
+    if crm_stage == "docs_sent":
+        return "otpravlena"
+    if crm_stage == "podpisany":
+        return "podpisana"
+    return "prinyata"
+
+
+def _stub_rows() -> list[dict]:
+    today = now_msk().date()
+    d0 = today.isoformat()
+    d1 = (today - timedelta(days=1)).isoformat()
+    return [
+        {
+            "id": 1,
+            "package_id": None,
+            "number": "Д-2026-0901",
+            "f01_order_no": "Т-101",
+            "f02_order_date": d0,
+            "f03_customer": "ООО Тестовый заказчик",
+            "f04_customer_inn": "",
+            "f05_customer_addr": "",
+            "f06_route": "Город А -> Город Б",
+            "f07_driver": "Иванов Тест",
+            "f08_vehicle": "А000АА21",
+            "f09_amount_rub": 120000,
+            "f10_payment": "10 б/д по оригиналам",
+            "f11_postal_addr": "",
+            "f12_ext_id": "ATI-9001",
+            "f13_carrier": "ООО Тест-Перевозчик",
+            "f14_carrier_inn": "0000000000",
+            "f15_our_order_no": "Д-2026-0901",
+            "f15_our_order_date": d0,
+            "f16_requests": "Тент, боковая погрузка",
+            "f17_tn_sent": 0,
+            "tn_sent_at": "",
+            "crm_stage": "v_puti",
+            "reestr_stage": "v_puti",
+            "mirror_sent_at": f"{d0}T10:15:00+03:00",
+            "unparsed_json": json.dumps(["f04_customer_inn", "f05_customer_addr", "f11_postal_addr"]),
+            "manual_json": "[]",
+            "owner": "Андрей (логист)",
+            "source": "robot",
+            "received_at": f"{d0}T09:10:00+03:00",
+            "last_change_at": f"{d0}T11:25:00+03:00",
+            "deleted_at": "",
+            "created_at": f"{d0}T09:10:00+03:00",
+            "updated_at": f"{d0}T11:25:00+03:00",
+        },
+        {
+            "id": 2,
+            "package_id": None,
+            "number": "Д-2026-0902",
+            "f01_order_no": "Т-102",
+            "f02_order_date": d0,
+            "f03_customer": "ИП Образцов",
+            "f04_customer_inn": "000000000000",
+            "f05_customer_addr": "г. Город А, ул. Тестовая, д. 1",
+            "f06_route": "Город Б -> Город В",
+            "f07_driver": "Петров Пример",
+            "f08_vehicle": "В000ВВ21",
+            "f09_amount_rub": 185000,
+            "f10_payment": "5 б/д б/н с НДС",
+            "f11_postal_addr": "г. Город А, а/я 10",
+            "f12_ext_id": "",
+            "f13_carrier": "ИП Пример",
+            "f14_carrier_inn": "000000000000",
+            "f15_our_order_no": "Д-2026-0902",
+            "f15_our_order_date": d0,
+            "f16_requests": "Позвонить за 2 часа до выгрузки",
+            "f17_tn_sent": 1,
+            "tn_sent_at": f"{d0}T14:20:00+03:00",
+            "crm_stage": "dostavlen",
+            "reestr_stage": "tn_otpravleny",
+            "mirror_sent_at": f"{d0}T12:00:00+03:00",
+            "unparsed_json": "[]",
+            "manual_json": json.dumps(["f04_customer_inn", "f05_customer_addr"]),
+            "owner": "Сергей",
+            "source": "robot",
+            "received_at": f"{d0}T10:05:00+03:00",
+            "last_change_at": f"{d0}T14:20:00+03:00",
+            "deleted_at": "",
+            "created_at": f"{d0}T10:05:00+03:00",
+            "updated_at": f"{d0}T14:20:00+03:00",
+        },
+        {
+            "id": 3,
+            "package_id": None,
+            "number": "Д-2026-0903",
+            "f01_order_no": "Т-103",
+            "f02_order_date": d0,
+            "f03_customer": "ООО Тестовый заказчик",
+            "f04_customer_inn": "",
+            "f05_customer_addr": "",
+            "f06_route": "Город А -> Город Б",
+            "f07_driver": "",
+            "f08_vehicle": "",
+            "f09_amount_rub": None,
+            "f10_payment": "",
+            "f11_postal_addr": "",
+            "f12_ext_id": "",
+            "f13_carrier": "ООО Учебный Транспорт",
+            "f14_carrier_inn": "",
+            "f15_our_order_no": "Д-2026-0903",
+            "f15_our_order_date": d0,
+            "f16_requests": "",
+            "f17_tn_sent": 0,
+            "tn_sent_at": "",
+            "crm_stage": "nahodka",
+            "reestr_stage": "prinyata",
+            "mirror_sent_at": "",
+            "unparsed_json": json.dumps([
+                "f04_customer_inn",
+                "f05_customer_addr",
+                "f07_driver",
+                "f08_vehicle",
+                "f09_amount_rub",
+                "f10_payment",
+                "f11_postal_addr",
+                "f14_carrier_inn",
+            ]),
+            "manual_json": "[]",
+            "owner": "",
+            "source": "robot",
+            "received_at": f"{d0}T12:40:00+03:00",
+            "last_change_at": f"{d0}T12:40:00+03:00",
+            "deleted_at": "",
+            "created_at": f"{d0}T12:40:00+03:00",
+            "updated_at": f"{d0}T12:40:00+03:00",
+        },
+        {
+            "id": 4,
+            "package_id": None,
+            "number": "Д-2026-0904",
+            "f01_order_no": "Т-104",
+            "f02_order_date": d0,
+            "f03_customer": "ИП Образцов",
+            "f04_customer_inn": "000000000000",
+            "f05_customer_addr": "г. Город В, ул. Примерная, д. 5",
+            "f06_route": "Город В -> Город А",
+            "f07_driver": "Иванов Тест",
+            "f08_vehicle": "А000АА21",
+            "f09_amount_rub": 240000,
+            "f10_payment": "Предоплата 50%, остаток по ТН",
+            "f11_postal_addr": "",
+            "f12_ext_id": "ATI-9004",
+            "f13_carrier": "ООО Тест-Перевозчик",
+            "f14_carrier_inn": "0000000000",
+            "f15_our_order_no": "Д-2026-0904",
+            "f15_our_order_date": d0,
+            "f16_requests": "Задняя погрузка, пломба",
+            "f17_tn_sent": 0,
+            "tn_sent_at": "",
+            "crm_stage": "zayavka",
+            "reestr_stage": "zerkalo",
+            "mirror_sent_at": f"{d0}T15:00:00+03:00",
+            "unparsed_json": json.dumps(["f11_postal_addr"]),
+            "manual_json": "[]",
+            "owner": "Андрей (логист)",
+            "source": "robot",
+            "received_at": f"{d0}T13:30:00+03:00",
+            "last_change_at": f"{d0}T15:00:00+03:00",
+            "deleted_at": "",
+            "created_at": f"{d0}T13:30:00+03:00",
+            "updated_at": f"{d0}T15:00:00+03:00",
+        },
+        {
+            "id": 5,
+            "package_id": None,
+            "number": "Д-2026-0905",
+            "f01_order_no": "Т-099",
+            "f02_order_date": d1,
+            "f03_customer": "ООО Учебная логистика",
+            "f04_customer_inn": "0000000000",
+            "f05_customer_addr": "г. Город Б, пр. Учебный, д. 2",
+            "f06_route": "Город А -> Город Б",
+            "f07_driver": "Сидоров Тест",
+            "f08_vehicle": "Е000ЕЕ21",
+            "f09_amount_rub": 75000,
+            "f10_payment": "7 б/д по сканам",
+            "f11_postal_addr": "г. Город Б, а/я 5",
+            "f12_ext_id": "",
+            "f13_carrier": "ИП Пример",
+            "f14_carrier_inn": "000000000000",
+            "f15_our_order_no": "Д-2026-0905",
+            "f15_our_order_date": d1,
+            "f16_requests": "Без опозданий",
+            "f17_tn_sent": 1,
+            "tn_sent_at": f"{d1}T18:10:00+03:00",
+            "crm_stage": "originaly",
+            "reestr_stage": "arhiv",
+            "mirror_sent_at": f"{d1}T12:30:00+03:00",
+            "unparsed_json": "[]",
+            "manual_json": "[]",
+            "owner": "Сергей",
+            "source": "import",
+            "received_at": f"{d1}T11:00:00+03:00",
+            "last_change_at": f"{d1}T18:10:00+03:00",
+            "deleted_at": "",
+            "created_at": f"{d1}T11:00:00+03:00",
+            "updated_at": f"{d1}T18:10:00+03:00",
+        },
+    ]
+
+
+def _stub_logs() -> list[dict]:
+    d0 = today_msk()
+    return [
+        {
+            "id": 1,
+            "number": "Д-2026-0901",
+            "at": f"{d0}T09:10:00+03:00",
+            "actor": "robot",
+            "via": "robot",
+            "field": "_create",
+            "old_value": "",
+            "new_value": "prinyata",
+        },
+        {
+            "id": 2,
+            "number": "Д-2026-0901",
+            "at": f"{d0}T10:15:00+03:00",
+            "actor": "robot",
+            "via": "robot",
+            "field": "_stage",
+            "old_value": "prinyata",
+            "new_value": "zerkalo",
+        },
+        {
+            "id": 3,
+            "number": "Д-2026-0901",
+            "at": f"{d0}T11:25:00+03:00",
+            "actor": "robot",
+            "via": "robot",
+            "field": "_stage",
+            "old_value": "zerkalo",
+            "new_value": "v_puti",
+        },
+    ]
+
+
+class _StubStore:
+    """Временное хранилище на выдуманных данных, пока не готов app.reestr."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict] = _stub_rows()
+        self.logs: list[dict] = _stub_logs()
+        self.settings: dict[str, str] = dict(DEFAULT_SETTINGS)
+
+    def get_settings(self) -> dict[str, str]:
+        return dict(self.settings)
+
+    def set_settings(self, values: dict[str, str]) -> dict[str, str]:
+        self.settings.update(values)
+        return dict(self.settings)
+
+    def select(self, filters: dict) -> dict:
+        date_by = filters.get("date_by") or "received"
+        date_from = filters.get("date_from") or ""
+        date_to = filters.get("date_to") or ""
+        stage = filters.get("stage") or ""
+        customer = (filters.get("customer") or "").strip().lower()
+        carrier = (filters.get("carrier") or "").strip().lower()
+        driver = (filters.get("driver") or "").strip().lower()
+        tn = filters.get("tn") or ""
+        page = int(filters.get("page") or 1)
+
+        matched = []
+        for row in self.rows:
+            if row.get("deleted_at"):
+                continue
+            dt_val = (row.get("f02_order_date") if date_by == "order" else row.get("received_at", "")[:10]) or ""
+            if date_from and (not dt_val or dt_val < date_from):
+                continue
+            if date_to and (not dt_val or dt_val > date_to):
+                continue
+            if stage and row.get("reestr_stage") != stage:
+                continue
+            if customer and customer not in (row.get("f03_customer") or "").lower():
+                continue
+            if carrier and carrier not in (row.get("f13_carrier") or "").lower():
+                continue
+            if driver and driver not in (row.get("f07_driver") or "").lower():
+                continue
+            if tn == "yes" and int(row.get("f17_tn_sent") or 0) != 1:
+                continue
+            if tn == "no" and int(row.get("f17_tn_sent") or 0) != 0:
+                continue
+            matched.append(dict(row))
+
+        matched.sort(key=lambda r: (r.get("received_at", ""), r.get("id", 0)), reverse=True)
+        totals = _compute_totals(matched)
+        total = len(matched)
+        pages = max(1, (total + LIST_PAGE_SIZE - 1) // LIST_PAGE_SIZE)
+        page = min(max(1, page), pages)
+        offset = (page - 1) * LIST_PAGE_SIZE
+        return {
+            "items": matched[offset : offset + LIST_PAGE_SIZE],
+            "totals": totals,
+            "page": page,
+            "pages": pages,
+            "total": total,
+        }
+
+    def get_case(self, number: str) -> tuple[dict, list[dict]]:
+        for row in self.rows:
+            if row["number"] == number and not row.get("deleted_at"):
+                logs = [dict(l) for l in self.logs if l["number"] == number]
+                logs.sort(key=lambda l: l["id"], reverse=True)
+                return dict(row), logs
+        raise ApiError(404, "Запись реестра не найдена.")
+
+    def update_case(self, number: str, fields: dict, actor: str) -> dict:
+        target = None
+        for row in self.rows:
+            if row["number"] == number and not row.get("deleted_at"):
+                target = row
+                break
+        if target is None:
+            raise ApiError(404, "Запись реестра не найдена.")
+
+        moment = now_msk_iso()
+        unparsed = set(_parse_json_list(target.get("unparsed_json")))
+        manual = set(_parse_json_list(target.get("manual_json")))
+        changed = []
+
+        for key, new_val in fields.items():
+            old_val = target.get(key)
+            if old_val != new_val:
+                target[key] = new_val
+                changed.append(key)
+                manual.add(key)
+                self.logs.append({
+                    "id": len(self.logs) + 1,
+                    "number": number,
+                    "at": moment,
+                    "actor": actor,
+                    "via": "manual",
+                    "field": key,
+                    "old_value": "" if old_val is None else str(old_val),
+                    "new_value": "" if new_val is None else str(new_val),
+                })
+            if key == "f09_amount_rub":
+                if new_val is None:
+                    unparsed.add(key)
+                else:
+                    unparsed.discard(key)
+            elif key != "f17_tn_sent":
+                if new_val:
+                    unparsed.discard(key)
+
+        if "f17_tn_sent" in changed:
+            target["tn_sent_at"] = moment if int(target["f17_tn_sent"] or 0) == 1 else ""
+
+        new_stage = _derive_stage(
+            target.get("crm_stage", ""),
+            target.get("mirror_sent_at", ""),
+            int(target.get("f17_tn_sent") or 0),
+        )
+        if new_stage != target.get("reestr_stage"):
+            old_stage = target.get("reestr_stage", "")
+            target["reestr_stage"] = new_stage
+            self.logs.append({
+                "id": len(self.logs) + 1,
+                "number": number,
+                "at": moment,
+                "actor": actor,
+                "via": "manual",
+                "field": "_stage",
+                "old_value": old_stage,
+                "new_value": new_stage,
+            })
+
+        target["unparsed_json"] = json.dumps(sorted(unparsed), ensure_ascii=False)
+        target["manual_json"] = json.dumps(sorted(manual), ensure_ascii=False)
+        if changed:
+            target["last_change_at"] = moment
+            target["updated_at"] = moment
+        return dict(target)
+
+    def soft_delete(self, number: str, actor: str) -> None:
+        for row in self.rows:
+            if row["number"] == number and not row.get("deleted_at"):
+                moment = now_msk_iso()
+                row["deleted_at"] = moment
+                row["last_change_at"] = moment
+                row["updated_at"] = moment
+                self.logs.append({
+                    "id": len(self.logs) + 1,
+                    "number": number,
+                    "at": moment,
+                    "actor": actor,
+                    "via": "manual",
+                    "field": "_delete",
+                    "old_value": "",
+                    "new_value": moment,
+                })
+                return
+        raise ApiError(404, "Запись реестра не найдена.")
+
+
+def _stub_store(request: Request) -> _StubStore:
+    store = getattr(request.app.state, "reestr_stub", None)
+    if store is None:
+        store = _StubStore()
+        request.app.state.reestr_stub = store
+    return store
+
+
+def _compute_totals(rows: list[dict]) -> dict:
+    by_stage = {st["code"]: 0 for st in REESTR_STAGES}
+    taken = 0
+    amount_sum = 0
+    amount_missing = 0
+    for row in rows:
+        st = row.get("reestr_stage") or "prinyata"
+        by_stage[st] = by_stage.get(st, 0) + 1
+        if st not in {"prinyata", "otkaz"}:
+            taken += 1
+        amt = row.get("f09_amount_rub")
+        if amt is None or amt == "":
+            amount_missing += 1
+        else:
+            amount_sum += int(amt)
+    return {
+        "total": len(rows),
+        "taken": taken,
+        "by_stage": by_stage,
+        "amount_sum": amount_sum,
+        "amount_missing": amount_missing,
+    }
+
+
+def _reestr_backend(db):
+    """Вернуть модуль app.reestr, если он уже добавлен и таблицы в БД созданы."""
+    try:
+        mod = importlib.import_module("app.reestr")
+    except ImportError:
+        return None
+    row = db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='reestr_cases'")
+    if row is None:
+        return None
+    return mod
+
+
+def _call_with_db(fn, db, *args, **kwargs):
+    params = list(inspect.signature(fn).parameters.values())
+    if params and params[0].name in {"db", "database"}:
+        return fn(db, *args, **kwargs)
+    if params and params[0].name == "conn":
+        with db.tx() as conn:
+            return fn(conn, *args, **kwargs)
+    return fn(*args, **kwargs)
+
+
+def _get_settings(request: Request) -> dict[str, str]:
+    db = request.app.state.db
+    mod = _reestr_backend(db)
+    if mod is None:
+        return _stub_store(request).get_settings()
+    fn = getattr(mod, "get_settings", None)
+    if callable(fn):
+        raw = _call_with_db(fn, db)
+        merged = dict(DEFAULT_SETTINGS)
+        merged.update({k: str(v) for k, v in (raw or {}).items()})
+        return merged
+    rows = db.q("SELECT key, value FROM reestr_settings")
+    merged = dict(DEFAULT_SETTINGS)
+    for row in rows:
+        merged[row["key"]] = row["value"]
+    return merged
+
+
+def _save_settings(request: Request, values: dict[str, str]) -> dict[str, str]:
+    db = request.app.state.db
+    mod = _reestr_backend(db)
+    if mod is None:
+        return _stub_store(request).set_settings(values)
+    fn = getattr(mod, "set_settings", None)
+    if callable(fn):
+        return _call_with_db(fn, db, values)
+    with db.tx() as conn:
+        for k, v in values.items():
+            conn.execute(
+                "INSERT INTO reestr_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (k, v),
+            )
+    return _get_settings(request)
+
+
+def _select_reestr(request: Request, filters: dict) -> dict:
+    db = request.app.state.db
+    mod = _reestr_backend(db)
+    if mod is None:
+        return _stub_store(request).select(filters)
+    fn = getattr(mod, "select_reestr", None) or getattr(mod, "list_reestr", None)
+    if callable(fn):
+        params = list(inspect.signature(fn).parameters.values())
+        if params and params[0].name in {"db", "database"}:
+            return fn(db, filters)
+        if params and params[0].name == "conn":
+            with db.tx() as conn:
+                return fn(conn, filters)
+        return fn(filters, db=db) if "db" in inspect.signature(fn).parameters else fn(filters)
+    raise ApiError(500, "Функция выборки реестра не найдена.")
+
+
+def _get_case(request: Request, number: str) -> tuple[dict, list[dict]]:
+    db = request.app.state.db
+    mod = _reestr_backend(db)
+    if mod is None:
+        return _stub_store(request).get_case(number)
+    fn = getattr(mod, "get_reestr_case", None) or getattr(mod, "get_case", None)
+    if callable(fn):
+        res = _call_with_db(fn, db, number)
+        if isinstance(res, tuple):
+            return res
+        return res, res.get("logs", [])
+    row = db.one("SELECT * FROM reestr_cases WHERE number = ? AND deleted_at = ''", (number,))
+    if not row:
+        raise ApiError(404, "Запись реестра не найдена.")
+    logs = db.q("SELECT * FROM reestr_log WHERE number = ? ORDER BY id DESC LIMIT 200", (number,))
+    return row, logs
+
+
+def _update_case(request: Request, number: str, fields: dict, actor: str) -> None:
+    db = request.app.state.db
+    mod = _reestr_backend(db)
+    if mod is None:
+        _stub_store(request).update_case(number, fields, actor)
+        return
+    with db.tx() as conn:
+        mod.upsert_reestr(conn, number, fields, actor=actor, via="manual", now=now_msk_iso())
+
+
+def _delete_case(request: Request, number: str, actor: str) -> None:
+    db = request.app.state.db
+    mod = _reestr_backend(db)
+    if mod is None:
+        _stub_store(request).soft_delete(number, actor)
+        return
+    fn = getattr(mod, "delete_reestr", None) or getattr(mod, "soft_delete_reestr", None)
+    if callable(fn):
+        _call_with_db(fn, db, number, actor=actor)
+        return
+    moment = now_msk_iso()
+    with db.tx() as conn:
+        row = conn.execute(
+            "SELECT number FROM reestr_cases WHERE number = ? AND deleted_at = ''",
+            (number,),
+        ).fetchone()
+        if row is None:
+            raise ApiError(404, "Запись реестра не найдена.")
+        conn.execute(
+            "UPDATE reestr_cases SET deleted_at = ?, last_change_at = ?, updated_at = ? WHERE number = ?",
+            (moment, moment, moment, number),
+        )
+        conn.execute(
+            "INSERT INTO reestr_log (number, at, actor, via, field, old_value, new_value) "
+            "VALUES (?, ?, ?, 'manual', '_delete', '', ?)",
+            (number, moment, actor, moment),
+        )
+
+
+def _view_row(row: dict, settings: dict[str, str]) -> dict:
+    unparsed = set(_parse_json_list(row.get("unparsed_json")))
+    manual = set(_parse_json_list(row.get("manual_json")))
+    out = dict(row)
+    out["unparsed"] = unparsed
+    out["manual"] = manual
+    out["stage_label"] = STAGE_LABEL.get(row.get("reestr_stage", ""), row.get("reestr_stage", ""))
+    out["updated_label"] = _fmt_msk_dt(row.get("last_change_at") or row.get("updated_at") or "")
+    out["received_label"] = _fmt_msk_dt(row.get("received_at") or "")
+    out["last_change_label"] = _fmt_msk_dt(row.get("last_change_at") or "")
+    out["f02_order_date_label"] = _fmt_date_ru(row.get("f02_order_date") or "")
+    out["f15_our_order_date_label"] = _fmt_date_ru(row.get("f15_our_order_date") or "")
+
+    amt = row.get("f09_amount_rub")
+    out["f09_amount_label"] = money(amt) if amt is not None and amt != "" else ""
+
+    c_no = row.get("f01_order_no") or ""
+    c_dt = out["f02_order_date_label"]
+    if c_no and c_dt:
+        out["customer_order_joined"] = f"{c_no} от {c_dt}"
+    else:
+        out["customer_order_joined"] = c_no or c_dt
+
+    o_no = row.get("f15_our_order_no") or ""
+    o_dt = out["f15_our_order_date_label"]
+    if o_no and o_dt:
+        out["our_order_joined"] = f"{o_no} от {o_dt}"
+    else:
+        out["our_order_joined"] = o_no or o_dt
+
+    if settings.get("id_source") == "case_number":
+        out["id_display"] = row.get("number") or ""
+    else:
+        out["id_display"] = row.get("f12_ext_id") or ""
+
+    out["tn_label"] = "да" if int(row.get("f17_tn_sent") or 0) == 1 else "нет"
+    out["tn_sent_label"] = _fmt_msk_dt(row.get("tn_sent_at") or "") if row.get("tn_sent_at") else ""
+    return out
+
+
+def _view_log(entry: dict) -> dict:
+    item = dict(entry)
+    field = item.get("field") or ""
+    item["at_label"] = _fmt_msk_dt(item.get("at") or "")
+    item["field_label"] = FIELD_LABELS.get(field, field)
+    old_v = item.get("old_value") or ""
+    new_v = item.get("new_value") or ""
+    if field in {"_stage", "_create"}:
+        old_v = STAGE_LABEL.get(old_v, old_v)
+        new_v = STAGE_LABEL.get(new_v, new_v)
+    elif field == "f17_tn_sent":
+        old_v = "да" if old_v == "1" else ("нет" if old_v == "0" else old_v)
+        new_v = "да" if new_v == "1" else ("нет" if new_v == "0" else new_v)
+    item["old_label"] = old_v or "—"
+    item["new_label"] = new_v or "—"
+    return item
+
+
+def _parse_date(raw: str, label: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if not _DATE_RE.fullmatch(val):
+        raise ApiError(422, f"Неверная дата «{label}»: нужен формат ГГГГ-ММ-ДД.")
+    try:
+        date.fromisoformat(val)
+    except ValueError as exc:
+        raise ApiError(422, f"Несуществующая дата «{label}».") from exc
+    return val
+
+
+def _extract_filters(request: Request, settings: dict[str, str]) -> tuple[dict, bool]:
+    qp = request.query_params
+    explicit_dates = "date_from" in qp or "date_to" in qp
+    raw_from = qp.get("date_from", "")
+    raw_to = qp.get("date_to", "")
+    if not explicit_dates and settings.get("default_period") == "today":
+        today = today_msk()
+        raw_from = today
+        raw_to = today
+
+    filters = {
+        "date_from": raw_from.strip(),
+        "date_to": raw_to.strip(),
+        "date_by": (qp.get("date_by") or "received").strip(),
+        "stage": (qp.get("stage") or "").strip(),
+        "customer": (qp.get("customer") or "").strip(),
+        "carrier": (qp.get("carrier") or "").strip(),
+        "driver": (qp.get("driver") or "").strip(),
+        "tn": (qp.get("tn") or "").strip(),
+        "page": _page_num(qp.get("page", "")),
+    }
+    return filters, explicit_dates
+
+
+def _validate_filters(filters: dict) -> None:
+    d_from = _parse_date(filters["date_from"], "С")
+    d_to = _parse_date(filters["date_to"], "По")
+    if d_from and d_to and d_from > d_to:
+        raise ApiError(422, "Дата начала периода больше даты окончания.")
+    if filters["date_by"] not in {"received", "order"}:
+        raise ApiError(422, "Неверный тип даты периода.")
+    if filters["stage"] and filters["stage"] not in STAGE_LABEL:
+        raise ApiError(422, "Неизвестная стадия реестра.")
+    if filters["tn"] and filters["tn"] not in {"yes", "no"}:
+        raise ApiError(422, "Фильтр ТН допускает значения: все, да или нет.")
+
+
+def _build_query(filters: dict, explicit_dates: bool = True, **overrides) -> str:
+    merged = dict(filters)
+    merged.update(overrides)
+    params: list[tuple[str, str]] = []
+    if explicit_dates or merged.get("date_from") or merged.get("date_to"):
+        params.append(("date_from", merged.get("date_from", "")))
+        params.append(("date_to", merged.get("date_to", "")))
+    if merged.get("date_by") and merged["date_by"] != "received":
+        params.append(("date_by", merged["date_by"]))
+    if merged.get("stage"):
+        params.append(("stage", merged["stage"]))
+    if merged.get("customer"):
+        params.append(("customer", merged["customer"]))
+    if merged.get("carrier"):
+        params.append(("carrier", merged["carrier"]))
+    if merged.get("driver"):
+        params.append(("driver", merged["driver"]))
+    if merged.get("tn"):
+        params.append(("tn", merged["tn"]))
+    page = int(merged.get("page") or 1)
+    if page > 1:
+        params.append(("page", str(page)))
+    return urlencode(params)
+
+
+def _render_reestr(
+    request: Request,
+    settings: dict[str, str],
+    filters: dict,
+    explicit_dates: bool,
+    *,
+    filter_err: str = "",
+    status_code: int = 200,
+    settings_form: dict[str, str] | None = None,
+    settings_err: str = "",
+):
+    if filter_err:
+        data = {"items": [], "totals": _compute_totals([]), "page": 1, "pages": 1, "total": 0}
+    else:
+        data = _select_reestr(request, filters)
+
+    raw_items = data.get("items") or []
+    rows = [_view_row(item, settings) for item in raw_items]
+    totals = data.get("totals") or _compute_totals(raw_items)
+    totals = dict(totals)
+    totals["amount_sum_label"] = money(totals.get("amount_sum") or 0)
+
+    page = int(data.get("page") or 1)
+    pages = int(data.get("pages") or 1)
+    total = int(data.get("total") or 0)
+    offset = (page - 1) * LIST_PAGE_SIZE
+
+    def stage_href(code: str) -> str:
+        qs = _build_query(filters, explicit_dates=True, stage=code, page=1)
+        return f"/reestr?{qs}" if qs else "/reestr"
+
+    export_qs = _build_query(filters, explicit_dates=True, page=1)
+    export_href = f"/reestr/export.xlsx?{export_qs}" if export_qs else "/reestr/export.xlsx"
+
+    prev_qs = _build_query(filters, explicit_dates=True, page=page - 1)
+    next_qs = _build_query(filters, explicit_dates=True, page=page + 1)
+
+    ctx = base_ctx(request, "reestr")
+    note_code = request.query_params.get("note", "")
+    if note_code in REESTR_NOTES:
+        ctx["note"] = REESTR_NOTES[note_code]
+    if settings_err:
+        ctx["err"] = settings_err
+
+    ctx.update({
+        "rows": rows,
+        "totals": totals,
+        "filters": filters,
+        "filter_err": filter_err,
+        "settings": settings_form or settings,
+        "settings_labels": SETTINGS_LABELS,
+        "reestr_stages": REESTR_STAGES,
+        "stage_href": stage_href,
+        "export_href": export_href,
+        "pager": {
+            "page": page,
+            "pages": pages,
+            "start": offset + 1 if rows else 0,
+            "stop": offset + len(rows),
+            "total": total,
+            "prev": (f"/reestr?{prev_qs}" if prev_qs else "/reestr") if page > 1 else "",
+            "next": (f"/reestr?{next_qs}" if next_qs else "/reestr") if page < pages else "",
+        },
+    })
+    return templates.TemplateResponse(request, "reestr.html", ctx, status_code=status_code)
+
+
+@router.get("/reestr")
+def page_reestr(request: Request):
+    settings = _get_settings(request)
+    filters, explicit_dates = _extract_filters(request, settings)
+    try:
+        _validate_filters(filters)
+    except ApiError as exc:
+        return _render_reestr(
+            request,
+            settings,
+            filters,
+            explicit_dates,
+            filter_err=exc.message,
+            status_code=exc.status,
+        )
+    return _render_reestr(request, settings, filters, explicit_dates)
+
+
+@router.post("/reestr/settings")
+async def page_reestr_settings(request: Request):
+    form = await request.form()
+    check_csrf(request, form.get("csrf"))
+    require_admin(request)
+
+    candidate = {
+        "close_hour": _form_last(form, "close_hour").strip(),
+        "id_source": _form_last(form, "id_source").strip(),
+        "pair_mode_customer": _form_last(form, "pair_mode_customer").strip(),
+        "pair_mode_ours": _form_last(form, "pair_mode_ours").strip(),
+        "default_period": _form_last(form, "default_period").strip(),
+    }
+
+    err = ""
+    if not _HOUR_RE.fullmatch(candidate["close_hour"]):
+        err = "Час закрытия дня должен быть в формате ЧЧ:ММ (например 19:00)."
+    elif candidate["id_source"] not in {"case_number", "ext_id", "manual"}:
+        err = "Неверный источник колонки id."
+    elif candidate["pair_mode_customer"] not in {"split", "joined"}:
+        err = "Неверный режим колонок заявки заказчика."
+    elif candidate["pair_mode_ours"] not in {"joined", "split"}:
+        err = "Неверный режим колонок нашей заявки."
+    elif candidate["default_period"] not in {"today", "all"}:
+        err = "Неверный период по умолчанию."
+
+    current_settings = _get_settings(request)
+    if err:
+        filters, explicit_dates = _extract_filters(request, current_settings)
+        return _render_reestr(
+            request,
+            current_settings,
+            filters,
+            explicit_dates,
+            status_code=422,
+            settings_form=candidate,
+            settings_err=err,
+        )
+
+    try:
+        _save_settings(request, candidate)
+    except ApiError as exc:
+        filters, explicit_dates = _extract_filters(request, current_settings)
+        return _render_reestr(
+            request,
+            current_settings,
+            filters,
+            explicit_dates,
+            status_code=exc.status,
+            settings_form=candidate,
+            settings_err=exc.message,
+        )
+    return RedirectResponse("/reestr?note=settings", status_code=303)
+
+
+def _load_card_or_404(request: Request, number: str):
+    try:
+        _, _, canon = canonical_number(number)
+        row, logs = _get_case(request, canon)
+    except ApiError:
+        return None
+    settings = _get_settings(request)
+    return _view_row(row, settings), [_view_log(entry) for entry in logs]
+
+
+@router.get("/reestr/{number}")
+def page_reestr_card(request: Request, number: str):
+    loaded = _load_card_or_404(request, number)
+    if loaded is None:
+        ctx = base_ctx(request, "reestr")
+        return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+    item, logs = loaded
+    ctx = base_ctx(request, "reestr", current_id=item.get("package_id"))
+    note_code = request.query_params.get("note", "")
+    if note_code in REESTR_NOTES:
+        ctx["note"] = REESTR_NOTES[note_code]
+    ctx.update({
+        "item": item,
+        "form_data": item,
+        "logs": logs,
+        "confirm_delete": False,
+    })
+    return templates.TemplateResponse(request, "reestr_card.html", ctx)
+
+
+@router.get("/reestr/{number}/delete")
+def page_reestr_delete_confirm(request: Request, number: str):
+    require_admin(request)
+    loaded = _load_card_or_404(request, number)
+    if loaded is None:
+        ctx = base_ctx(request, "reestr")
+        return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+    item, logs = loaded
+    ctx = base_ctx(request, "reestr", current_id=item.get("package_id"))
+    ctx.update({
+        "item": item,
+        "form_data": item,
+        "logs": logs,
+        "confirm_delete": True,
+    })
+    return templates.TemplateResponse(request, "reestr_card.html", ctx)
+
+
+def _parse_edit_form(form) -> tuple[dict, dict, str]:
+    raw_form: dict = {}
+    parsed: dict = {}
+    err = ""
+
+    for key in TEXT_FIELDS:
+        val = _form_last(form, key).replace("\x00", "").strip()
+        raw_form[key] = val
+        if len(val) > 500 and not err:
+            err = f"Поле «{FIELD_LABELS[key]}» длиннее 500 символов."
+        parsed[key] = val[:500]
+
+    for key in ("f02_order_date", "f15_our_order_date"):
+        val = _form_last(form, key).strip()
+        raw_form[key] = val
+        if val and not err:
+            try:
+                _parse_date(val, FIELD_LABELS[key])
+            except ApiError as exc:
+                err = exc.message
+        parsed[key] = val
+
+    raw_amt = _form_last(form, "f09_amount_rub").strip()
+    raw_form["f09_amount_rub"] = raw_amt
+    if raw_amt == "":
+        parsed["f09_amount_rub"] = None
+    else:
+        cleaned = raw_amt.replace(" ", "").replace("\u00a0", "").replace("₽", "")
+        if not re.fullmatch(r"\d+", cleaned):
+            if not err:
+                err = "Сумма должна быть целым неотрицательным числом."
+        else:
+            amt_num = int(cleaned)
+            if amt_num > 100_000_000:
+                if not err:
+                    err = "Сумма слишком велика (максимум 100 000 000 ₽)."
+            else:
+                parsed["f09_amount_rub"] = amt_num
+
+    tn_val = 1 if _form_last(form, "f17_tn_sent").strip() in {"1", "on", "true", "yes"} else 0
+    raw_form["f17_tn_sent"] = tn_val
+    parsed["f17_tn_sent"] = tn_val
+    return parsed, raw_form, err
+
+
+@router.post("/reestr/{number}/edit")
+async def page_reestr_edit(request: Request, number: str):
+    form = await request.form()
+    check_csrf(request, form.get("csrf"))
+    require_writer(request)
+
+    loaded = _load_card_or_404(request, number)
+    if loaded is None:
+        ctx = base_ctx(request, "reestr")
+        return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+    item, logs = loaded
+
+    parsed, raw_form, err = _parse_edit_form(form)
+    if err:
+        ctx = base_ctx(request, "reestr", current_id=item.get("package_id"))
+        ctx["err"] = err
+        ctx.update({
+            "item": item,
+            "form_data": {**item, **raw_form},
+            "logs": logs,
+            "confirm_delete": False,
+        })
+        return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=422)
+
+    changed_fields = {
+        key: val for key, val in parsed.items()
+        if item.get(key) != val
+    }
+    try:
+        if changed_fields:
+            _update_case(request, item["number"], changed_fields, actor_name(request))
+    except ApiError as exc:
+        ctx = base_ctx(request, "reestr", current_id=item.get("package_id"))
+        ctx["err"] = exc.message
+        ctx.update({
+            "item": item,
+            "form_data": {**item, **raw_form},
+            "logs": logs,
+            "confirm_delete": False,
+        })
+        return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=exc.status)
+
+    return RedirectResponse(f"/reestr/{item['number']}?note=saved", status_code=303)
+
+
+@router.post("/reestr/{number}/delete")
+async def page_reestr_delete(request: Request, number: str):
+    form = await request.form()
+    check_csrf(request, form.get("csrf"))
+    require_admin(request)
+
+    try:
+        _, _, canon = canonical_number(number)
+        _delete_case(request, canon, actor_name(request))
+    except ApiError as exc:
+        if exc.status == 404:
+            ctx = base_ctx(request, "reestr")
+            return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+        raise
+
+    return RedirectResponse("/reestr?note=deleted", status_code=303)
