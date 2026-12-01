@@ -7,11 +7,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib
 import inspect
 import json
 import os
 import re
+import secrets
 import threading
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode
@@ -35,6 +38,8 @@ from app.ui import (
 router = APIRouter()
 
 MSK = timezone(timedelta(hours=3))
+# Секрет уровня процесса: после перезапуска старые токены редактирования/удаления недействительны (409).
+_EDIT_TOKEN_SECRET: bytes = secrets.token_bytes(32)
 
 REESTR_STAGES: list[dict[str, str]] = [
     {"code": "prinyata", "label": "Принята"},
@@ -141,6 +146,7 @@ SETTINGS_LABELS = {
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _HOUR_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_EDIT_TOKEN_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 REESTR_NOTES = {
     "saved": "Сохранено.",
@@ -219,6 +225,7 @@ def _stub_rows() -> list[dict]:
     return [
         {
             "id": 1,
+            "version": 1,
             "package_id": None,
             "number": "Д-2026-0901",
             "f01_order_no": "Т-101",
@@ -255,6 +262,7 @@ def _stub_rows() -> list[dict]:
         },
         {
             "id": 2,
+            "version": 1,
             "package_id": None,
             "number": "Д-2026-0902",
             "f01_order_no": "Т-102",
@@ -291,6 +299,7 @@ def _stub_rows() -> list[dict]:
         },
         {
             "id": 3,
+            "version": 1,
             "package_id": None,
             "number": "Д-2026-0903",
             "f01_order_no": "Т-103",
@@ -336,6 +345,7 @@ def _stub_rows() -> list[dict]:
         },
         {
             "id": 4,
+            "version": 1,
             "package_id": None,
             "number": "Д-2026-0904",
             "f01_order_no": "Т-104",
@@ -372,6 +382,7 @@ def _stub_rows() -> list[dict]:
         },
         {
             "id": 5,
+            "version": 1,
             "package_id": None,
             "number": "Д-2026-0905",
             "f01_order_no": "Т-099",
@@ -527,7 +538,7 @@ class _StubStore:
         parsed_fields: dict,
         actor: str,
         *,
-        expected_version: str,
+        edit_token: str,
     ) -> dict:
         with self._lock:
             target = None
@@ -538,9 +549,9 @@ class _StubStore:
             if target is None:
                 raise ApiError(404, "Запись реестра не найдена.")
 
-            current_version = _row_version(target)
-            if not expected_version or expected_version != current_version:
+            if not _verify_edit_token(target, edit_token):
                 raise ApiError(409, "Дело изменено, обновите страницу.")
+            current_ver = _row_version_int(target)
 
             changed_fields = {
                 key: new_val for key, new_val in parsed_fields.items()
@@ -549,7 +560,7 @@ class _StubStore:
             if not changed_fields:
                 return dict(target)
 
-            moment = _next_moment(str(target.get("updated_at") or ""))
+            moment = now_msk_iso()
             unparsed = set(_parse_json_list(target.get("unparsed_json")))
             manual = set(_parse_json_list(target.get("manual_json")))
 
@@ -600,15 +611,19 @@ class _StubStore:
 
             target["unparsed_json"] = json.dumps(sorted(unparsed), ensure_ascii=False)
             target["manual_json"] = json.dumps(sorted(manual), ensure_ascii=False)
+            target["version"] = current_ver + 1
             target["last_change_at"] = moment
             target["updated_at"] = moment
             return dict(target)
 
-    def soft_delete(self, number: str, actor: str) -> None:
+    def soft_delete(self, number: str, actor: str, *, edit_token: str) -> None:
         with self._lock:
             for row in self.rows:
                 if row["number"] == number and not row.get("deleted_at"):
-                    moment = _next_moment(str(row.get("updated_at") or ""))
+                    if not _verify_edit_token(row, edit_token):
+                        raise ApiError(409, "Дело изменено, обновите страницу.")
+                    moment = now_msk_iso()
+                    row["version"] = _row_version_int(row) + 1
                     row["deleted_at"] = moment
                     row["last_change_at"] = moment
                     row["updated_at"] = moment
@@ -646,30 +661,47 @@ def _demo_enabled(request: Request, form=None) -> bool:
     return _demo_env_enabled() or _demo_query_enabled(request, form)
 
 
-def _row_version(row: dict) -> str:
+def _row_version_int(row: dict) -> int:
     ver = row.get("version")
-    upd = str(row.get("updated_at") or "")
-    chg = str(row.get("last_change_at") or "")
-    if ver is not None and ver != "":
-        return f"v{ver}|{upd}"
-    return upd or chg or str(row.get("id") or "")
-
-
-def _next_moment(prev_updated_at: str) -> str:
-    moment = now_msk_iso()
-    if not prev_updated_at:
-        return moment
+    if ver is None or ver == "":
+        return 1
     try:
-        cur_dt = datetime.fromisoformat(moment)
-        prev_dt = datetime.fromisoformat(prev_updated_at.replace("Z", "+00:00"))
-        if prev_dt.tzinfo is None:
-            prev_dt = prev_dt.replace(tzinfo=MSK)
-        if cur_dt <= prev_dt:
-            moment = (prev_dt.astimezone(MSK) + timedelta(seconds=1)).isoformat(timespec="seconds")
-    except ValueError:
-        if moment == prev_updated_at:
-            moment = f"{moment}#"
-    return moment
+        return int(ver)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _row_version(row: dict) -> str:
+    return str(_row_version_int(row))
+
+
+def _edit_token_payload(row: dict) -> bytes:
+    case_id = "" if row.get("id") is None else str(row.get("id"))
+    case_num = str(row.get("number") or "")
+    ver = _row_version(row)
+    updated_at = str(row.get("updated_at") or "")
+    return json.dumps(
+        [case_id, case_num, ver, updated_at],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _make_edit_token(row: dict) -> str:
+    return hmac.new(_EDIT_TOKEN_SECRET, _edit_token_payload(row), hashlib.sha256).hexdigest()
+
+
+def _verify_edit_token(row: dict, token: str) -> bool:
+    if not isinstance(token, str) or not token.isascii() or _EDIT_TOKEN_RE.fullmatch(token) is None:
+        return False
+    expected = _make_edit_token(row)
+    return hmac.compare_digest(expected, token)
+
+
+def _ensure_reestr_version_col(conn) -> None:
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(reestr_cases)").fetchall()}
+    if "version" not in cols:
+        conn.execute("ALTER TABLE reestr_cases ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
 
 
 def _field_changed(current_val, new_val, key: str) -> bool:
@@ -825,7 +857,7 @@ def _save_case_edit(
     parsed_fields: dict,
     actor: str,
     *,
-    expected_version: str,
+    edit_token: str,
     mode: str,
     mod,
 ) -> None:
@@ -834,13 +866,14 @@ def _save_case_edit(
             number,
             parsed_fields,
             actor,
-            expected_version=expected_version,
+            edit_token=edit_token,
         )
         return
     if mode != "db":
         raise ApiError(503, "Бэкенд реестра не подключён.")
     db = request.app.state.db
     with db.tx() as conn:
+        _ensure_reestr_version_col(conn)
         row_raw = conn.execute(
             "SELECT * FROM reestr_cases WHERE number = ? AND deleted_at = ''",
             (number,),
@@ -848,49 +881,81 @@ def _save_case_edit(
         if row_raw is None:
             raise ApiError(404, "Запись реестра не найдена.")
         current = dict(row_raw)
-        current_version = _row_version(current)
-        if not expected_version or expected_version != current_version:
+        if not _verify_edit_token(current, edit_token):
             raise ApiError(409, "Дело изменено, обновите страницу.")
+        current_ver = _row_version_int(current)
         changed_fields = {
             key: val for key, val in parsed_fields.items()
             if _field_changed(current.get(key), val, key)
         }
         if changed_fields:
-            moment = _next_moment(str(current.get("updated_at") or ""))
+            moment = now_msk_iso()
             mod.upsert_reestr(conn, number, changed_fields, actor=actor, via="manual", now=moment)
             after_raw = conn.execute(
-                "SELECT * FROM reestr_cases WHERE number = ?",
+                "SELECT version FROM reestr_cases WHERE number = ?",
                 (number,),
             ).fetchone()
-            if after_raw is not None and _row_version(dict(after_raw)) == current_version:
+            if after_raw is not None and _row_version_int(dict(after_raw)) <= current_ver:
                 conn.execute(
-                    "UPDATE reestr_cases SET updated_at = ?, last_change_at = ? WHERE number = ?",
-                    (moment, moment, number),
+                    "UPDATE reestr_cases SET version = ? WHERE number = ?",
+                    (current_ver + 1, number),
                 )
 
 
-def _delete_case(request: Request, number: str, actor: str, *, mode: str, mod) -> None:
+def _delete_case(
+    request: Request,
+    number: str,
+    actor: str,
+    *,
+    edit_token: str,
+    mode: str,
+    mod,
+) -> None:
     if mode == "demo":
-        _stub_store(request).soft_delete(number, actor)
+        _stub_store(request).soft_delete(number, actor, edit_token=edit_token)
         return
     if mode != "db":
         raise ApiError(503, "Бэкенд реестра не подключён.")
     db = request.app.state.db
     fn = getattr(mod, "delete_reestr", None) or getattr(mod, "soft_delete_reestr", None)
     if callable(fn):
+        params = list(inspect.signature(fn).parameters.values())
+        if params and params[0].name == "conn":
+            with db.tx() as conn:
+                _ensure_reestr_version_col(conn)
+                row = conn.execute(
+                    "SELECT * FROM reestr_cases WHERE number = ? AND deleted_at = ''",
+                    (number,),
+                ).fetchone()
+                if row is None:
+                    raise ApiError(404, "Запись реестра не найдена.")
+                if not _verify_edit_token(dict(row), edit_token):
+                    raise ApiError(409, "Дело изменено, обновите страницу.")
+                fn(conn, number, actor=actor)
+            return
+        row = db.one("SELECT * FROM reestr_cases WHERE number = ? AND deleted_at = ''", (number,))
+        if row is None:
+            raise ApiError(404, "Запись реестра не найдена.")
+        if not _verify_edit_token(row, edit_token):
+            raise ApiError(409, "Дело изменено, обновите страницу.")
         _call_with_db(fn, db, number, actor=actor)
         return
     with db.tx() as conn:
+        _ensure_reestr_version_col(conn)
         row = conn.execute(
-            "SELECT number, updated_at FROM reestr_cases WHERE number = ? AND deleted_at = ''",
+            "SELECT * FROM reestr_cases WHERE number = ? AND deleted_at = ''",
             (number,),
         ).fetchone()
         if row is None:
             raise ApiError(404, "Запись реестра не найдена.")
-        moment = _next_moment(str(row["updated_at"] or ""))
+        current = dict(row)
+        if not _verify_edit_token(current, edit_token):
+            raise ApiError(409, "Дело изменено, обновите страницу.")
+        moment = now_msk_iso()
+        next_ver = _row_version_int(current) + 1
         conn.execute(
-            "UPDATE reestr_cases SET deleted_at = ?, last_change_at = ?, updated_at = ? WHERE number = ?",
-            (moment, moment, moment, number),
+            "UPDATE reestr_cases SET deleted_at = ?, last_change_at = ?, updated_at = ?, version = ? WHERE number = ?",
+            (moment, moment, moment, next_ver, number),
         )
         conn.execute(
             "INSERT INTO reestr_log (number, at, actor, via, field, old_value, new_value) "
@@ -1323,6 +1388,77 @@ def _load_card_or_404(
     return item, [_view_log(entry) for entry in logs]
 
 
+def _format_conflict_value(key: str, val, *, raw_text: str | None = None) -> str:
+    if key == "f17_tn_sent":
+        return "да" if int(val or 0) == 1 else "нет"
+    if key in {"f02_order_date", "f15_our_order_date"}:
+        return _fmt_date_ru(str(val or "")) or "—"
+    if key == "f09_amount_rub":
+        if val is None or val == "":
+            return raw_text if raw_text else "—"
+        return money(int(val))
+    text = str(val or "")
+    return text or "—"
+
+
+def _conflict_diffs(fresh_item: dict, parsed: dict, raw_form: dict) -> list[dict]:
+    diffs: list[dict] = []
+    for key in ALL_EDIT_FIELDS:
+        if _field_changed(fresh_item.get(key), parsed.get(key), key):
+            diffs.append({
+                "field": key,
+                "label": FIELD_LABELS.get(key, key),
+                "current": _format_conflict_value(key, fresh_item.get(key)),
+                "submitted": _format_conflict_value(
+                    key,
+                    parsed.get(key),
+                    raw_text=str(raw_form.get(key) or ""),
+                ),
+            })
+    return diffs
+
+
+def _raw_conflict_diffs(fresh_item: dict, form) -> list[dict]:
+    """Сравнивает отправленные строковые поля с актуальной записью без разбора сумм и дат."""
+    diffs: list[dict] = []
+    for key in ALL_EDIT_FIELDS:
+        if key == "f17_tn_sent":
+            cur_val = 1 if int(fresh_item.get(key) or 0) == 1 else 0
+            if key not in form and not cur_val:
+                continue
+            sub_val = 1 if _form_last(form, key).strip() in {"1", "on", "true", "yes"} else 0
+            if cur_val != sub_val:
+                diffs.append({
+                    "field": key,
+                    "label": FIELD_LABELS.get(key, key),
+                    "current": "да" if cur_val else "нет",
+                    "submitted": "да" if sub_val else "нет",
+                })
+            continue
+        if key not in form:
+            continue
+        sub_raw = _form_last(form, key).replace("\x00", "").strip()
+        if key == "f09_amount_rub":
+            cur_amt = fresh_item.get(key)
+            cur_raw = "" if cur_amt in (None, "") else str(int(cur_amt))
+            cur_label = _format_conflict_value(key, cur_amt)
+        elif key in {"f02_order_date", "f15_our_order_date"}:
+            cur_raw = str(fresh_item.get(key) or "")
+            cur_label = _format_conflict_value(key, cur_raw)
+        else:
+            cur_raw = str(fresh_item.get(key) or "")
+            cur_label = cur_raw or "—"
+        if sub_raw != cur_raw:
+            sub_label = (sub_raw[:500] + "…") if len(sub_raw) > 500 else (sub_raw or "—")
+            diffs.append({
+                "field": key,
+                "label": FIELD_LABELS.get(key, key),
+                "current": cur_label,
+                "submitted": sub_label,
+            })
+    return diffs
+
+
 def _card_ctx(
     request: Request,
     item: dict,
@@ -1331,8 +1467,10 @@ def _card_ctx(
     mode: str,
     demo_query: bool,
     form_data: dict | None = None,
-    form_version: str | None = None,
+    edit_token: str | None = None,
     confirm_delete: bool = False,
+    conflict: bool = False,
+    conflict_diffs: list[dict] | None = None,
     err: str = "",
 ) -> dict:
     ctx = base_ctx(request, "reestr", current_id=item.get("linked_package_id"))
@@ -1343,10 +1481,12 @@ def _card_ctx(
         ctx["err"] = err
     ctx.update({
         "item": item,
-        "form_data": form_data or item,
-        "form_version": item["version"] if form_version is None else form_version,
+        "form_data": item if conflict else (form_data or item),
+        "edit_token": "" if conflict else (_make_edit_token(item) if edit_token is None else edit_token),
         "logs": logs,
-        "confirm_delete": confirm_delete,
+        "confirm_delete": False if conflict else confirm_delete,
+        "conflict": conflict,
+        "conflict_diffs": conflict_diffs or [],
         "demo_mode": mode == "demo",
         "demo_query": demo_query,
         "reestr_href": "/reestr?demo=1" if demo_query else "/reestr",
@@ -1419,16 +1559,19 @@ def _parse_edit_form(form) -> tuple[dict, dict, str]:
         parsed["f09_amount_rub"] = None
     else:
         cleaned = raw_amt.replace(" ", "").replace("\u00a0", "").replace("₽", "")
-        if not re.fullmatch(r"\d+", cleaned):
+        if not re.fullmatch(r"[0-9]+", cleaned):
             if not err:
                 err = "Сумма должна быть целым неотрицательным числом."
+        elif len(cleaned) > 64:
+            if not err:
+                err = "Сумма слишком велика (максимум 100 000 000 ₽)."
         else:
-            amt_num = int(cleaned)
-            if amt_num > 100_000_000:
+            significant = cleaned.lstrip("0") or "0"
+            if len(significant) > 9 or int(significant) > 100_000_000:
                 if not err:
                     err = "Сумма слишком велика (максимум 100 000 000 ₽)."
             else:
-                parsed["f09_amount_rub"] = amt_num
+                parsed["f09_amount_rub"] = int(significant)
 
     tn_val = 1 if _form_last(form, "f17_tn_sent").strip() in {"1", "on", "true", "yes"} else 0
     raw_form["f17_tn_sent"] = tn_val
@@ -1453,13 +1596,22 @@ async def page_reestr_edit(request: Request, number: str):
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
     item, logs = loaded
 
-    submitted_version = (
-        _form_last(form, "updated_at")
-        or _form_last(form, "version")
-        or _form_last(form, "expected_version")
-    ).strip()
+    submitted_token = _form_last(form, "edit_token")
+    if not _verify_edit_token(item, submitted_token):
+        ctx = _card_ctx(
+            request,
+            item,
+            logs,
+            mode=mode,
+            demo_query=demo_query,
+            conflict=True,
+            conflict_diffs=_raw_conflict_diffs(item, form),
+            err="Дело изменено, обновите страницу.",
+        )
+        return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=409)
 
     parsed, raw_form, err = _parse_edit_form(form)
+
     if err:
         ctx = _card_ctx(
             request,
@@ -1468,7 +1620,7 @@ async def page_reestr_edit(request: Request, number: str):
             mode=mode,
             demo_query=demo_query,
             form_data={**item, **raw_form},
-            form_version=submitted_version or item["version"],
+            edit_token=submitted_token,
             err=err,
         )
         return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=422)
@@ -1479,7 +1631,7 @@ async def page_reestr_edit(request: Request, number: str):
             item["number"],
             parsed,
             actor_name(request),
-            expected_version=submitted_version,
+            edit_token=submitted_token,
             mode=mode,
             mod=mod,
         )
@@ -1489,6 +1641,19 @@ async def page_reestr_edit(request: Request, number: str):
             return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
         fresh = _load_card_or_404(request, item["number"], mode=mode, mod=mod, demo_query=demo_query)
         fresh_item, fresh_logs = fresh if fresh is not None else (item, logs)
+        if exc.status == 409:
+            ctx = _card_ctx(
+                request,
+                fresh_item,
+                fresh_logs,
+                mode=mode,
+                demo_query=demo_query,
+                conflict=True,
+                conflict_diffs=_conflict_diffs(fresh_item, parsed, raw_form),
+                err=exc.message,
+            )
+            return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=409)
+        kept_token = submitted_token if _verify_edit_token(fresh_item, submitted_token) else ""
         ctx = _card_ctx(
             request,
             fresh_item,
@@ -1496,7 +1661,7 @@ async def page_reestr_edit(request: Request, number: str):
             mode=mode,
             demo_query=demo_query,
             form_data={**fresh_item, **raw_form},
-            form_version=submitted_version or fresh_item["version"],
+            edit_token=kept_token,
             err=exc.message,
         )
         return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=exc.status)
@@ -1516,13 +1681,54 @@ async def page_reestr_delete(request: Request, number: str):
     if mode == "unavailable":
         return _unavailable_card_response(request)
 
+    loaded = _load_card_or_404(request, number, mode=mode, mod=mod, demo_query=demo_query)
+    if loaded is None:
+        ctx = base_ctx(request, "reestr")
+        return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+    item, logs = loaded
+
+    submitted_token = _form_last(form, "edit_token")
+    if not _verify_edit_token(item, submitted_token):
+        ctx = _card_ctx(
+            request,
+            item,
+            logs,
+            mode=mode,
+            demo_query=demo_query,
+            conflict=True,
+            err="Дело изменено, обновите страницу.",
+        )
+        return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=409)
+
     try:
-        _, _, canon = canonical_number(number)
-        _delete_case(request, canon, actor_name(request), mode=mode, mod=mod)
+        _delete_case(
+            request,
+            item["number"],
+            actor_name(request),
+            edit_token=submitted_token,
+            mode=mode,
+            mod=mod,
+        )
     except ApiError as exc:
         if exc.status == 404:
             ctx = base_ctx(request, "reestr")
             return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+        if exc.status == 409:
+            loaded = _load_card_or_404(request, number, mode=mode, mod=mod, demo_query=demo_query)
+            if loaded is None:
+                ctx = base_ctx(request, "reestr")
+                return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+            fresh_item, fresh_logs = loaded
+            ctx = _card_ctx(
+                request,
+                fresh_item,
+                fresh_logs,
+                mode=mode,
+                demo_query=demo_query,
+                conflict=True,
+                err=exc.message,
+            )
+            return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=409)
         raise
 
     suffix = "note=deleted&demo=1" if demo_query else "note=deleted"
