@@ -1,0 +1,4 @@
+skvoznoj_n;data;klient;marshrut;gruz;stavka;srok;komu;status;krasnye_flagi;reshenie;podpisano_klient;podpisano_perevozchik;pochta_out;pochta_in_skan;tg_thread;otkryto;kommentarij;email_klient;email_perevozchik;message_id_out;max_user_id;channels_mirror;client_sent_at;client_to;mirror_status;mirror_channels;mirror_to;mirror_sent_at;client_reply;mirror_reply
+1;01.12.2026;ООО Тестовый заказчик;Город А -> Город Б;Коробки;150000;по сканам;ИП Образцов;polucheno;;;;;;;;;просьба позвонить до погрузки;client@example.com;carrier@example.com;;;;;;;;;;;
+3;01.12.2026;ООО Тестовый заказчик;Город А -> Город Б;Коробки;80000;предоплата;ИП Образцов;polucheno;;;;;;;;;черновик;client@example.com;;;;;;;;;;;;
+abc;01.12.2026;ООО Тестовый заказчик;Город А -> Город Б;Коробки;договорная;;;polucheno;;;;;;;;;битая строка;;;;;;;;;;;;;
