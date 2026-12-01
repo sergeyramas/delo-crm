@@ -7,11 +7,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib
 import inspect
 import json
 import os
 import re
+import secrets
 import threading
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode
@@ -35,6 +38,8 @@ from app.ui import (
 router = APIRouter()
 
 MSK = timezone(timedelta(hours=3))
+# Секрет уровня процесса: после перезапуска старые токены редактирования/удаления недействительны (409).
+_EDIT_TOKEN_SECRET: bytes = secrets.token_bytes(32)
 
 REESTR_STAGES: list[dict[str, str]] = [
     {"code": "prinyata", "label": "Принята"},
@@ -532,7 +537,7 @@ class _StubStore:
         parsed_fields: dict,
         actor: str,
         *,
-        expected_version: str,
+        edit_token: str,
     ) -> dict:
         with self._lock:
             target = None
@@ -543,9 +548,9 @@ class _StubStore:
             if target is None:
                 raise ApiError(404, "Запись реестра не найдена.")
 
-            current_ver = _row_version_int(target)
-            if not expected_version or expected_version != str(current_ver):
+            if not _verify_edit_token(target, edit_token):
                 raise ApiError(409, "Дело изменено, обновите страницу.")
+            current_ver = _row_version_int(target)
 
             changed_fields = {
                 key: new_val for key, new_val in parsed_fields.items()
@@ -610,10 +615,12 @@ class _StubStore:
             target["updated_at"] = moment
             return dict(target)
 
-    def soft_delete(self, number: str, actor: str) -> None:
+    def soft_delete(self, number: str, actor: str, *, edit_token: str) -> None:
         with self._lock:
             for row in self.rows:
                 if row["number"] == number and not row.get("deleted_at"):
+                    if not _verify_edit_token(row, edit_token):
+                        raise ApiError(409, "Дело изменено, обновите страницу.")
                     moment = now_msk_iso()
                     row["version"] = _row_version_int(row) + 1
                     row["deleted_at"] = moment
@@ -665,6 +672,29 @@ def _row_version_int(row: dict) -> int:
 
 def _row_version(row: dict) -> str:
     return str(_row_version_int(row))
+
+
+def _edit_token_payload(row: dict) -> bytes:
+    case_id = "" if row.get("id") is None else str(row.get("id"))
+    case_num = str(row.get("number") or "")
+    ver = _row_version(row)
+    updated_at = str(row.get("updated_at") or "")
+    return json.dumps(
+        [case_id, case_num, ver, updated_at],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _make_edit_token(row: dict) -> str:
+    return hmac.new(_EDIT_TOKEN_SECRET, _edit_token_payload(row), hashlib.sha256).hexdigest()
+
+
+def _verify_edit_token(row: dict, token: str) -> bool:
+    if not token or not isinstance(token, str):
+        return False
+    expected = _make_edit_token(row)
+    return hmac.compare_digest(expected, token)
 
 
 def _ensure_reestr_version_col(conn) -> None:
@@ -826,7 +856,7 @@ def _save_case_edit(
     parsed_fields: dict,
     actor: str,
     *,
-    expected_version: str,
+    edit_token: str,
     mode: str,
     mod,
 ) -> None:
@@ -835,7 +865,7 @@ def _save_case_edit(
             number,
             parsed_fields,
             actor,
-            expected_version=expected_version,
+            edit_token=edit_token,
         )
         return
     if mode != "db":
@@ -850,9 +880,9 @@ def _save_case_edit(
         if row_raw is None:
             raise ApiError(404, "Запись реестра не найдена.")
         current = dict(row_raw)
-        current_ver = _row_version_int(current)
-        if not expected_version or expected_version != str(current_ver):
+        if not _verify_edit_token(current, edit_token):
             raise ApiError(409, "Дело изменено, обновите страницу.")
+        current_ver = _row_version_int(current)
         changed_fields = {
             key: val for key, val in parsed_fields.items()
             if _field_changed(current.get(key), val, key)
@@ -871,27 +901,57 @@ def _save_case_edit(
                 )
 
 
-def _delete_case(request: Request, number: str, actor: str, *, mode: str, mod) -> None:
+def _delete_case(
+    request: Request,
+    number: str,
+    actor: str,
+    *,
+    edit_token: str,
+    mode: str,
+    mod,
+) -> None:
     if mode == "demo":
-        _stub_store(request).soft_delete(number, actor)
+        _stub_store(request).soft_delete(number, actor, edit_token=edit_token)
         return
     if mode != "db":
         raise ApiError(503, "Бэкенд реестра не подключён.")
     db = request.app.state.db
     fn = getattr(mod, "delete_reestr", None) or getattr(mod, "soft_delete_reestr", None)
     if callable(fn):
+        params = list(inspect.signature(fn).parameters.values())
+        if params and params[0].name == "conn":
+            with db.tx() as conn:
+                _ensure_reestr_version_col(conn)
+                row = conn.execute(
+                    "SELECT * FROM reestr_cases WHERE number = ? AND deleted_at = ''",
+                    (number,),
+                ).fetchone()
+                if row is None:
+                    raise ApiError(404, "Запись реестра не найдена.")
+                if not _verify_edit_token(dict(row), edit_token):
+                    raise ApiError(409, "Дело изменено, обновите страницу.")
+                fn(conn, number, actor=actor)
+            return
+        row = db.one("SELECT * FROM reestr_cases WHERE number = ? AND deleted_at = ''", (number,))
+        if row is None:
+            raise ApiError(404, "Запись реестра не найдена.")
+        if not _verify_edit_token(row, edit_token):
+            raise ApiError(409, "Дело изменено, обновите страницу.")
         _call_with_db(fn, db, number, actor=actor)
         return
     with db.tx() as conn:
         _ensure_reestr_version_col(conn)
         row = conn.execute(
-            "SELECT number, version FROM reestr_cases WHERE number = ? AND deleted_at = ''",
+            "SELECT * FROM reestr_cases WHERE number = ? AND deleted_at = ''",
             (number,),
         ).fetchone()
         if row is None:
             raise ApiError(404, "Запись реестра не найдена.")
+        current = dict(row)
+        if not _verify_edit_token(current, edit_token):
+            raise ApiError(409, "Дело изменено, обновите страницу.")
         moment = now_msk_iso()
-        next_ver = _row_version_int(dict(row)) + 1
+        next_ver = _row_version_int(current) + 1
         conn.execute(
             "UPDATE reestr_cases SET deleted_at = ?, last_change_at = ?, updated_at = ?, version = ? WHERE number = ?",
             (moment, moment, moment, next_ver, number),
@@ -1365,7 +1425,7 @@ def _card_ctx(
     mode: str,
     demo_query: bool,
     form_data: dict | None = None,
-    form_version: str | None = None,
+    edit_token: str | None = None,
     confirm_delete: bool = False,
     conflict: bool = False,
     conflict_diffs: list[dict] | None = None,
@@ -1380,9 +1440,9 @@ def _card_ctx(
     ctx.update({
         "item": item,
         "form_data": item if conflict else (form_data or item),
-        "form_version": "" if conflict else (item["version"] if form_version is None else form_version),
+        "edit_token": "" if conflict else (_make_edit_token(item) if edit_token is None else edit_token),
         "logs": logs,
-        "confirm_delete": confirm_delete,
+        "confirm_delete": False if conflict else confirm_delete,
         "conflict": conflict,
         "conflict_diffs": conflict_diffs or [],
         "demo_mode": mode == "demo",
@@ -1491,14 +1551,11 @@ async def page_reestr_edit(request: Request, number: str):
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
     item, logs = loaded
 
-    submitted_version = (
-        _form_last(form, "version")
-        or _form_last(form, "expected_version")
-        or _form_last(form, "updated_at")
-    ).strip()
+    submitted_token = _form_last(form, "edit_token").strip()
 
     parsed, raw_form, err = _parse_edit_form(form)
     if err:
+        kept_token = submitted_token if _verify_edit_token(item, submitted_token) else ""
         ctx = _card_ctx(
             request,
             item,
@@ -1506,7 +1563,7 @@ async def page_reestr_edit(request: Request, number: str):
             mode=mode,
             demo_query=demo_query,
             form_data={**item, **raw_form},
-            form_version=submitted_version,
+            edit_token=kept_token,
             err=err,
         )
         return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=422)
@@ -1517,7 +1574,7 @@ async def page_reestr_edit(request: Request, number: str):
             item["number"],
             parsed,
             actor_name(request),
-            expected_version=submitted_version,
+            edit_token=submitted_token,
             mode=mode,
             mod=mod,
         )
@@ -1539,6 +1596,7 @@ async def page_reestr_edit(request: Request, number: str):
                 err=exc.message,
             )
             return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=409)
+        kept_token = submitted_token if _verify_edit_token(fresh_item, submitted_token) else ""
         ctx = _card_ctx(
             request,
             fresh_item,
@@ -1546,7 +1604,7 @@ async def page_reestr_edit(request: Request, number: str):
             mode=mode,
             demo_query=demo_query,
             form_data={**fresh_item, **raw_form},
-            form_version=submitted_version,
+            edit_token=kept_token,
             err=exc.message,
         )
         return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=exc.status)
@@ -1566,13 +1624,37 @@ async def page_reestr_delete(request: Request, number: str):
     if mode == "unavailable":
         return _unavailable_card_response(request)
 
+    submitted_token = _form_last(form, "edit_token").strip()
     try:
         _, _, canon = canonical_number(number)
-        _delete_case(request, canon, actor_name(request), mode=mode, mod=mod)
+        _delete_case(
+            request,
+            canon,
+            actor_name(request),
+            edit_token=submitted_token,
+            mode=mode,
+            mod=mod,
+        )
     except ApiError as exc:
         if exc.status == 404:
             ctx = base_ctx(request, "reestr")
             return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+        if exc.status == 409:
+            loaded = _load_card_or_404(request, number, mode=mode, mod=mod, demo_query=demo_query)
+            if loaded is None:
+                ctx = base_ctx(request, "reestr")
+                return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+            fresh_item, fresh_logs = loaded
+            ctx = _card_ctx(
+                request,
+                fresh_item,
+                fresh_logs,
+                mode=mode,
+                demo_query=demo_query,
+                conflict=True,
+                err=exc.message,
+            )
+            return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=409)
         raise
 
     suffix = "note=deleted&demo=1" if demo_query else "note=deleted"

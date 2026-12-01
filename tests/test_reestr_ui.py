@@ -15,18 +15,30 @@ def _assert_no_js_or_inline_style(html: str) -> None:
     assert not re.search(r"\sstyle\s*=", lowered)
 
 
-def _extract_hidden_version(html: str) -> str:
-    m = re.search(r'<input type="hidden" name="version" value="([^"]*)"', html)
-    assert m, "hidden input version not found in edit form"
-    return m.group(1)
+def _extract_edit_token(html: str, *, expected_count: int = 1) -> str:
+    assert 'name="version"' not in html
+    assert 'name="updated_at"' not in html
+    assert 'name="expected_version"' not in html
+    m = re.search(r'<input type="hidden" name="edit_token" value="([^"]*)"', html)
+    assert m, "hidden input edit_token not found in form"
+    token = m.group(1)
+    if token:
+        assert re.fullmatch(r"[0-9a-f]{64}", token), f"unexpected token format: {token!r}"
+        assert html.count(token) == expected_count
+    return token
 
 
-def _assert_no_conflict_resubmit_form(html: str) -> None:
+def _assert_no_conflict_resubmit_form(html: str, *forbidden_tokens: str) -> None:
+    assert 'name="edit_token"' not in html
     assert 'name="version"' not in html
     assert 'name="updated_at"' not in html
     assert 'name="expected_version"' not in html
     assert "/edit" not in html
     assert ">Сохранить<" not in html
+    assert ">Подтвердить удаление<" not in html
+    for tok in forbidden_tokens:
+        if tok:
+            assert tok not in html
 
 
 def _basic_client(tmp_path, monkeypatch, *, demo: bool = True) -> TestClient:
@@ -188,14 +200,14 @@ def test_reestr_card_edit_writes_log_and_updates_table(client, monkeypatch):
     assert "1. Номер заявки заказчика" in card.text
     assert "17. ТН отправлены" in card.text
     assert "Журнал изменений" in card.text
-    version = _extract_hidden_version(card.text)
+    edit_token = _extract_edit_token(card.text)
 
     token = client.cookies["delo_csrf"]
     bad_amt = client.post(
         "/reestr/Д-2026-0901/edit",
         data={
             "csrf": token,
-            "version": version,
+            "edit_token": edit_token,
             "f01_order_no": "Т-101",
             "f02_order_date": "2026-12-01",
             "f03_customer": "ООО Тестовый заказчик",
@@ -210,7 +222,7 @@ def test_reestr_card_edit_writes_log_and_updates_table(client, monkeypatch):
         "/reestr/Д-2026-0901/edit",
         data={
             "csrf": token,
-            "version": version,
+            "edit_token": edit_token,
             "f01_order_no": "Т-101-ПРАВКА",
             "f02_order_date": "2026-12-01",
             "f03_customer": "ООО Тестовый заказчик",
@@ -248,9 +260,15 @@ def test_reestr_optimistic_lock_two_cards_demo(client, monkeypatch):
     card1 = client.get("/reestr/Д-2026-0901")
     card2 = client.get("/reestr/Д-2026-0901")
     assert card1.status_code == 200 and card2.status_code == 200
-    v1 = _extract_hidden_version(card1.text)
-    v2 = _extract_hidden_version(card2.text)
-    assert v1 == v2
+    t1 = _extract_edit_token(card1.text)
+    t2 = _extract_edit_token(card2.text)
+    assert t1 == t2
+
+    # Токен привязан к конкретному делу (id, version, updated_at)
+    other_card = client.get("/reestr/Д-2026-0902")
+    assert other_card.status_code == 200
+    t_other = _extract_edit_token(other_card.text)
+    assert t_other != t1
 
     token = client.cookies["delo_csrf"]
     base_fields = {
@@ -277,57 +295,76 @@ def test_reestr_optimistic_lock_two_cards_demo(client, monkeypatch):
     # Первая карточка сохраняет новую сумму 250000
     save1 = client.post(
         "/reestr/Д-2026-0901/edit",
-        data={**base_fields, "version": v1, "f09_amount_rub": "250000"},
+        data={**base_fields, "edit_token": t1, "f09_amount_rub": "250000"},
         follow_redirects=True,
     )
     assert save1.status_code == 200
     assert 'value="250000"' in save1.text
-    assert _extract_hidden_version(save1.text) == "2"
+    t_fresh = _extract_edit_token(save1.text)
+    assert t_fresh != t1
 
-    # Вторая (устаревшая) форма меняет только номер заявки и несёт старую сумму 120000 и старую версию v2
+    # Вторая (устаревшая) форма меняет только номер заявки и несёт старую сумму 120000 и старый токен t2
     save2 = client.post(
         "/reestr/Д-2026-0901/edit",
-        data={**base_fields, "version": v2, "f01_order_no": "Т-101-СТАРАЯ-ФОРМА"},
+        data={**base_fields, "edit_token": t2, "f01_order_no": "Т-101-СТАРАЯ-ФОРМА"},
     )
     assert save2.status_code == 409
     _assert_no_js_or_inline_style(save2.text)
     assert "дело изменено, обновите страницу" in save2.text.lower()
     assert "конфликт версий" in save2.text.lower()
-    _assert_no_conflict_resubmit_form(save2.text)
+    _assert_no_conflict_resubmit_form(save2.text, t2, t_fresh)
     assert "250 000" in save2.text or "250\u00a0000" in save2.text
     assert "Т-101-СТАРАЯ-ФОРМА" in save2.text  # показано только в таблице сравнения как несохранённое
 
-    # Повторная отправка устаревшей карточки (ни со старой версией, ни без версии) не меняет данные
-    retry_stale = client.post(
-        "/reestr/Д-2026-0901/edit",
-        data={**base_fields, "version": v2, "f01_order_no": "Т-101-СТАРАЯ-ФОРМА"},
-    )
-    assert retry_stale.status_code == 409
-    _assert_no_conflict_resubmit_form(retry_stale.text)
+    # Подстановка угаданных version/updated_at/expected_version без токена или со старым/чужим токеном -> 409
+    demo_row = next(r for r in client.app.state.reestr_stub.rows if r["number"] == "Д-2026-0901")
+    guessed = {
+        "version": str(demo_row["version"]),
+        "expected_version": str(demo_row["version"]),
+        "updated_at": demo_row["updated_at"],
+    }
+    for extra in (
+        guessed,
+        {**guessed, "edit_token": t2},
+        {**guessed, "edit_token": t_other},
+        {**guessed, "edit_token": "0" * 64},
+        {"edit_token": ""},
+    ):
+        attempt = client.post(
+            "/reestr/Д-2026-0901/edit",
+            data={**base_fields, **extra, "f01_order_no": "Т-101-УГАДАНО", "f09_amount_rub": "999999"},
+        )
+        assert attempt.status_code == 409
+        _assert_no_conflict_resubmit_form(attempt.text, t2, t_fresh)
 
-    retry_no_ver = client.post(
+    # 422 без токена или с устаревшим токеном не подставляет свежий токен в скрытое поле
+    bad_no_tok = client.post(
         "/reestr/Д-2026-0901/edit",
-        data={**base_fields, "f01_order_no": "Т-101-БЕЗ-ВЕРСИИ"},
+        data={**base_fields, **guessed, "edit_token": t2, "f09_amount_rub": "нечисло"},
     )
-    assert retry_no_ver.status_code == 409
-    _assert_no_conflict_resubmit_form(retry_no_ver.text)
+    assert bad_no_tok.status_code == 422
+    assert _extract_edit_token(bad_no_tok.text) == ""
+    assert t_fresh not in bad_no_tok.text
 
-    # 422 без версии также не подставляет свежую версию в скрытое поле
-    bad_no_ver = client.post(
-        "/reestr/Д-2026-0901/edit",
-        data={**base_fields, "f09_amount_rub": "нечисло"},
-    )
-    assert bad_no_ver.status_code == 422
-    assert _extract_hidden_version(bad_no_ver.text) == ""
-
-    # Проверяем, что запись не затёрлась и ни сумма, ни номер заявки из устаревшей формы не записались
+    # Запись не затёрлась
     fresh = client.get("/reestr/Д-2026-0901")
     assert fresh.status_code == 200
-    assert _extract_hidden_version(fresh.text) == "2"
+    fresh_tok = _extract_edit_token(fresh.text)
+    assert fresh_tok == t_fresh
     assert 'value="250000"' in fresh.text
     assert 'value="Т-101"' in fresh.text
     assert "Т-101-СТАРАЯ-ФОРМА" not in fresh.text
-    assert "Т-101-БЕЗ-ВЕРСИИ" not in fresh.text
+    assert "Т-101-УГАДАНО" not in fresh.text
+
+    # С актуальным токеном правка проходит (303 -> редирект)
+    ok = client.post(
+        "/reestr/Д-2026-0901/edit",
+        data={**base_fields, "edit_token": fresh_tok, "f09_amount_rub": "250000", "f01_order_no": "Т-101-АКТУАЛ"},
+        follow_redirects=False,
+    )
+    assert ok.status_code == 303
+    after = client.get("/reestr/Д-2026-0901")
+    assert 'value="Т-101-АКТУАЛ"' in after.text
 
 
 def _setup_sqlite_reestr(client, monkeypatch) -> None:
@@ -427,9 +464,9 @@ def test_reestr_optimistic_lock_two_cards_sqlite_tx(client, monkeypatch):
     card1 = client.get("/reestr/Д-2026-0777")
     card2 = client.get("/reestr/Д-2026-0777")
     assert card1.status_code == 200 and card2.status_code == 200
-    v1 = _extract_hidden_version(card1.text)
-    v2 = _extract_hidden_version(card2.text)
-    assert v1 == v2 == "1"
+    t1 = _extract_edit_token(card1.text)
+    t2 = _extract_edit_token(card2.text)
+    assert t1 == t2
 
     token = client.cookies["delo_csrf"]
     base_fields = {
@@ -455,40 +492,64 @@ def test_reestr_optimistic_lock_two_cards_sqlite_tx(client, monkeypatch):
 
     r1 = client.post(
         "/reestr/Д-2026-0777/edit",
-        data={**base_fields, "version": v1, "f09_amount_rub": "333000"},
+        data={**base_fields, "edit_token": t1, "f09_amount_rub": "333000"},
         follow_redirects=True,
     )
     assert r1.status_code == 200
     assert 'value="333000"' in r1.text
-    assert _extract_hidden_version(r1.text) == "2"
+    t_v2 = _extract_edit_token(r1.text)
+    assert t_v2 != t1
 
     r2 = client.post(
         "/reestr/Д-2026-0777/edit",
-        data={**base_fields, "version": v2, "f01_order_no": "Т-777-ЗАТИРКА"},
+        data={**base_fields, "edit_token": t2, "f01_order_no": "Т-777-ЗАТИРКА"},
     )
     assert r2.status_code == 409
     assert "дело изменено, обновите страницу" in r2.text.lower()
-    _assert_no_conflict_resubmit_form(r2.text)
+    _assert_no_conflict_resubmit_form(r2.text, t2, t_v2)
 
-    # Повторное сохранение из устаревшей формы (или без версии) не меняет данные в БД
-    r2_retry = client.post(
-        "/reestr/Д-2026-0777/edit",
-        data={**base_fields, "version": v2, "f01_order_no": "Т-777-ЗАТИРКА"},
+    # После 409 подставляем угаданные version/updated_at/expected_version (и старый токен) -> 409, данные не изменились
+    row_now = client.app.state.db.one(
+        "SELECT version, updated_at FROM reestr_cases WHERE number = 'Д-2026-0777'"
     )
-    assert r2_retry.status_code == 409
-    _assert_no_conflict_resubmit_form(r2_retry.text)
-
-    r2_no_ver = client.post(
-        "/reestr/Д-2026-0777/edit",
-        data={**base_fields, "f01_order_no": "Т-777-БЕЗ-ВЕРСИИ"},
-    )
-    assert r2_no_ver.status_code == 409
-    _assert_no_conflict_resubmit_form(r2_no_ver.text)
+    for extra in (
+        {"edit_token": t2},
+        {},
+        {
+            "version": str(row_now["version"]),
+            "expected_version": str(row_now["version"]),
+            "updated_at": row_now["updated_at"],
+        },
+        {
+            "version": str(row_now["version"]),
+            "expected_version": str(row_now["version"]),
+            "updated_at": row_now["updated_at"],
+            "edit_token": t2,
+        },
+    ):
+        r_guess = client.post(
+            "/reestr/Д-2026-0777/edit",
+            data={**base_fields, **extra, "f01_order_no": "Т-777-ЗАТИРКА", "f09_amount_rub": "999999"},
+        )
+        assert r_guess.status_code == 409
+        _assert_no_conflict_resubmit_form(r_guess.text, t2, t_v2)
 
     row = client.app.state.db.one("SELECT version, f01_order_no, f09_amount_rub FROM reestr_cases WHERE number = 'Д-2026-0777'")
     assert row["version"] == 2
     assert row["f09_amount_rub"] == 333000
     assert row["f01_order_no"] == "Т-777"
+
+    # С актуальным токеном -> 303 и запись проходит
+    ok = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**base_fields, "edit_token": t_v2, "f09_amount_rub": "333000", "f01_order_no": "Т-777-ОК"},
+        follow_redirects=False,
+    )
+    assert ok.status_code == 303
+    row_after = client.app.state.db.one("SELECT version, f01_order_no, f09_amount_rub FROM reestr_cases WHERE number = 'Д-2026-0777'")
+    assert row_after["version"] == 3
+    assert row_after["f09_amount_rub"] == 333000
+    assert row_after["f01_order_no"] == "Т-777-ОК"
 
 
 def test_reestr_two_edits_same_second_185959_no_timestamp_shift(client, monkeypatch):
@@ -503,8 +564,7 @@ def test_reestr_two_edits_same_second_185959_no_timestamp_shift(client, monkeypa
     monkeypatch.setenv("REESTR_DEMO", "1")
     card = client.get("/reestr/Д-2026-0901")
     assert card.status_code == 200
-    v1 = _extract_hidden_version(card.text)
-    assert v1 == "1"
+    t1 = _extract_edit_token(card.text)
 
     token = client.cookies["delo_csrf"]
     demo_base = {
@@ -530,21 +590,21 @@ def test_reestr_two_edits_same_second_185959_no_timestamp_shift(client, monkeypa
 
     e1 = client.post(
         "/reestr/Д-2026-0901/edit",
-        data={**demo_base, "version": v1, "f09_amount_rub": "210000"},
+        data={**demo_base, "edit_token": t1, "f09_amount_rub": "210000"},
         follow_redirects=True,
     )
     assert e1.status_code == 200
-    v2 = _extract_hidden_version(e1.text)
-    assert v2 == "2"
+    t2 = _extract_edit_token(e1.text)
+    assert t2 != t1
 
     e2 = client.post(
         "/reestr/Д-2026-0901/edit",
-        data={**demo_base, "version": v2, "f09_amount_rub": "210000", "f01_order_no": "Т-185959"},
+        data={**demo_base, "edit_token": t2, "f09_amount_rub": "210000", "f01_order_no": "Т-185959"},
         follow_redirects=True,
     )
     assert e2.status_code == 200
-    v3 = _extract_hidden_version(e2.text)
-    assert v3 == "3"
+    t3 = _extract_edit_token(e2.text)
+    assert t3 != t2
 
     store = client.app.state.reestr_stub
     demo_row = next(r for r in store.rows if r["number"] == "Д-2026-0901")
@@ -559,8 +619,7 @@ def test_reestr_two_edits_same_second_185959_no_timestamp_shift(client, monkeypa
     _setup_sqlite_reestr(client, monkeypatch)
     db_card = client.get("/reestr/Д-2026-0777")
     assert db_card.status_code == 200
-    dv1 = _extract_hidden_version(db_card.text)
-    assert dv1 == "1"
+    dt1 = _extract_edit_token(db_card.text)
 
     db_base = {
         "csrf": token,
@@ -585,21 +644,21 @@ def test_reestr_two_edits_same_second_185959_no_timestamp_shift(client, monkeypa
 
     de1 = client.post(
         "/reestr/Д-2026-0777/edit",
-        data={**db_base, "version": dv1, "f09_amount_rub": "222000"},
+        data={**db_base, "edit_token": dt1, "f09_amount_rub": "222000"},
         follow_redirects=True,
     )
     assert de1.status_code == 200
-    dv2 = _extract_hidden_version(de1.text)
-    assert dv2 == "2"
+    dt2 = _extract_edit_token(de1.text)
+    assert dt2 != dt1
 
     de2 = client.post(
         "/reestr/Д-2026-0777/edit",
-        data={**db_base, "version": dv2, "f09_amount_rub": "222000", "f01_order_no": "Т-777-185959"},
+        data={**db_base, "edit_token": dt2, "f09_amount_rub": "222000", "f01_order_no": "Т-777-185959"},
         follow_redirects=True,
     )
     assert de2.status_code == 200
-    dv3 = _extract_hidden_version(de2.text)
-    assert dv3 == "3"
+    dt3 = _extract_edit_token(de2.text)
+    assert dt3 != dt2
 
     db_row = client.app.state.db.one(
         "SELECT version, last_change_at, updated_at FROM reestr_cases WHERE number = 'Д-2026-0777'"
@@ -615,12 +674,13 @@ def test_reestr_two_edits_same_second_185959_no_timestamp_shift(client, monkeypa
 def test_reestr_roles_csrf_delete_and_settings(tmp_path, monkeypatch):
     local = _basic_client(tmp_path, monkeypatch, demo=True)
 
-    # Operator: read-only, no edit/delete/settings controls, 403 on POST
+    # Operator: read-only, no edit/delete/settings controls, 403 on POST (no token leaked)
     oper_page = local.get("/reestr", auth=("oper", "oper-pass"))
     assert oper_page.status_code == 200
     assert "/reestr/settings" not in oper_page.text
     oper_card = local.get("/reestr/Д-2026-0901", auth=("oper", "oper-pass"))
     assert oper_card.status_code == 200
+    assert 'name="edit_token"' not in oper_card.text
     assert "/reestr/Д-2026-0901/edit" not in oper_card.text
     assert "/reestr/Д-2026-0901/delete" not in oper_card.text
 
@@ -711,17 +771,136 @@ def test_reestr_roles_csrf_delete_and_settings(tmp_path, monkeypatch):
     assert "15а. № нашей заявки" in ok_settings.text
     assert "Д-2026-0905" in ok_settings.text  # yesterday's row appears under default_period=all
 
-    # Admin confirmation page + soft delete
+    # Admin confirmation page + soft delete (требует актуальный edit_token)
     confirm = local.get("/reestr/Д-2026-0904/delete", auth=("sergey", "admin-pass"))
     assert confirm.status_code == 200
     assert "Подтвердить удаление" in confirm.text
+    del_token = _extract_edit_token(confirm.text, expected_count=2)
+
+    # Удаление без токена или с угаданными version/updated_at -> 409 и запись остаётся
+    del_no_tok = local.post(
+        "/reestr/Д-2026-0904/delete",
+        data={"csrf": admin_csrf, "confirm": "yes", "version": "1", "expected_version": "1"},
+        auth=("sergey", "admin-pass"),
+    )
+    assert del_no_tok.status_code == 409
+    _assert_no_conflict_resubmit_form(del_no_tok.text, del_token)
+    assert local.get("/reestr/Д-2026-0904", auth=("sergey", "admin-pass")).status_code == 200
+
+    # Чужой токен (или после правки дела) для delete -> 409
+    other_card = local.get("/reestr/Д-2026-0901", auth=("sergey", "admin-pass"))
+    other_tok = _extract_edit_token(other_card.text)
+    del_wrong_tok = local.post(
+        "/reestr/Д-2026-0904/delete",
+        data={"csrf": admin_csrf, "confirm": "yes", "edit_token": other_tok},
+        auth=("sergey", "admin-pass"),
+    )
+    assert del_wrong_tok.status_code == 409
+    _assert_no_conflict_resubmit_form(del_wrong_tok.text, del_token, other_tok)
 
     deleted = local.post(
         "/reestr/Д-2026-0904/delete",
-        data={"csrf": admin_csrf, "confirm": "yes"},
+        data={"csrf": admin_csrf, "confirm": "yes", "edit_token": del_token},
         auth=("sergey", "admin-pass"),
         follow_redirects=True,
     )
     assert deleted.status_code == 200
     assert "Д-2026-0904" not in deleted.text
     assert local.get("/reestr/Д-2026-0904", auth=("sergey", "admin-pass")).status_code == 404
+
+
+def test_reestr_edit_token_invalidated_after_process_restart(tmp_path, monkeypatch):
+    import importlib
+    import app.main as app_main
+    import app.reestr_ui as reestr_ui
+
+    # Процесс 1: получаем токен на карточке
+    client1 = _basic_client(tmp_path, monkeypatch, demo=False)
+    _setup_sqlite_reestr(client1, monkeypatch)
+
+    card_before = client1.get("/reestr/Д-2026-0777", auth=("sergey", "admin-pass"))
+    assert card_before.status_code == 200
+    old_token = _extract_edit_token(card_before.text)
+    del_before = client1.get("/reestr/Д-2026-0777/delete", auth=("sergey", "admin-pass"))
+    assert del_before.status_code == 200
+    old_del_token = _extract_edit_token(del_before.text, expected_count=2)
+    assert old_del_token == old_token
+
+    # Имитируем перезапуск процесса: перезагрузка модулей генерирует новый случайный секрет процесса
+    reloaded_reestr_ui = importlib.reload(reestr_ui)
+    importlib.reload(app_main)
+    client2 = TestClient(app_main.create_app())
+    assert reloaded_reestr_ui._EDIT_TOKEN_SECRET != b""
+
+    auth = ("sergey", "admin-pass")
+    client2.get("/reestr/Д-2026-0777", auth=auth)
+    csrf2 = client2.cookies["delo_csrf"]
+
+    # Старый токен после перезапуска даёт 409 при правке и удалении, данные в БД не меняются
+    stale_edit = client2.post(
+        "/reestr/Д-2026-0777/edit",
+        data={
+            "csrf": csrf2,
+            "edit_token": old_token,
+            "version": "1",
+            "expected_version": "1",
+            "updated_at": "2026-12-01T10:00:00+03:00",
+            "f01_order_no": "Т-777-ПОСЛЕ-РЕСТАРТА",
+            "f02_order_date": "2026-12-01",
+            "f03_customer": "ООО Реальный БД",
+            "f09_amount_rub": "999000",
+        },
+        auth=auth,
+    )
+    assert stale_edit.status_code == 409
+    _assert_no_conflict_resubmit_form(stale_edit.text, old_token)
+
+    stale_delete = client2.post(
+        "/reestr/Д-2026-0777/delete",
+        data={
+            "csrf": csrf2,
+            "confirm": "yes",
+            "edit_token": old_del_token,
+            "version": "1",
+            "expected_version": "1",
+            "updated_at": "2026-12-01T10:00:00+03:00",
+        },
+        auth=auth,
+    )
+    assert stale_delete.status_code == 409
+    _assert_no_conflict_resubmit_form(stale_delete.text, old_del_token)
+
+    row = client2.app.state.db.one(
+        "SELECT version, f01_order_no, f09_amount_rub, deleted_at FROM reestr_cases WHERE number = 'Д-2026-0777'"
+    )
+    assert row["version"] == 1
+    assert row["f01_order_no"] == "Т-777"
+    assert row["f09_amount_rub"] == 100000
+    assert row["deleted_at"] == ""
+
+    # Новый токен нового процесса работает штатно (303)
+    card_after = client2.get("/reestr/Д-2026-0777", auth=auth)
+    assert card_after.status_code == 200
+    new_token = _extract_edit_token(card_after.text)
+    assert new_token != old_token
+
+    ok_edit = client2.post(
+        "/reestr/Д-2026-0777/edit",
+        data={
+            "csrf": csrf2,
+            "edit_token": new_token,
+            "f01_order_no": "Т-777-НОВЫЙ-ПРОЦЕСС",
+            "f02_order_date": "2026-12-01",
+            "f03_customer": "ООО Реальный БД",
+            "f09_amount_rub": "111000",
+        },
+        auth=auth,
+        follow_redirects=False,
+    )
+    assert ok_edit.status_code == 303
+    row_after = client2.app.state.db.one(
+        "SELECT version, f01_order_no, f09_amount_rub FROM reestr_cases WHERE number = 'Д-2026-0777'"
+    )
+    assert row_after["version"] == 2
+    assert row_after["f01_order_no"] == "Т-777-НОВЫЙ-ПРОЦЕСС"
+    assert row_after["f09_amount_rub"] == 111000
