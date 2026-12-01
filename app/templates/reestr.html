@@ -1,0 +1,264 @@
+{% extends "base.html" %}
+{% block title %}ATI Delivery · CRM — Реестр заявок{% endblock %}
+
+{% macro show_cell(val, col, unparsed, manual) -%}
+  {%- if val is not none and val != '' -%}
+    {{ val }}
+  {%- elif col in unparsed or (col not in manual and col not in ['f12_ext_id', 'f16_requests']) -%}
+    <span class="unparsed">не разобрано</span>
+  {%- else -%}
+    <span class="mut">—</span>
+  {%- endif -%}
+{%- endmacro %}
+
+{% block body %}
+{% if demo_mode %}
+<div class="banner" role="status">Демо-режим: показаны тестовые строки (изменения сохраняются только в памяти, бэкенд <code>app.reestr</code> не подключён).</div>
+{% endif %}
+
+<div class="card split reestr-head">
+  <div>
+    <h1>Реестр заявок</h1>
+    <p class="mut">17 полей заявки, время МСК. Нажмите на номер дела для карточки (или пакета CRM, если привязан) и «Править» для редактирования и журнала.</p>
+  </div>
+  {% if not backend_unavailable %}
+  <div class="reestr-head-actions">
+    <a class="btn reestr-excel-btn" href="{{ export_href }}">Скачать Excel</a>
+  </div>
+  {% endif %}
+</div>
+
+{% if filter_err %}
+<div class="banner banner-err" role="alert">{{ filter_err }}</div>
+{% endif %}
+
+{% if backend_unavailable %}
+<div class="card">
+  <div class="reestr-empty">
+    <p><b>Бэкенд реестра не подключён.</b></p>
+    <p class="mut">Модуль <code>app.reestr</code> или таблица <code>reestr_cases</code> ещё не развёрнуты. Без явного флага тестовые данные не подставляются.</p>
+    <p><a class="btn ghost" href="/reestr?demo=1">Открыть демо-режим</a></p>
+  </div>
+</div>
+{% else %}
+<div class="card">
+  <h2>Фильтры</h2>
+  <form class="reestr-filters" method="get" action="/reestr">
+    {% if demo_query %}<input type="hidden" name="demo" value="1">{% endif %}
+    <div class="field">
+      <label for="f-date-from">Период с</label>
+      <input id="f-date-from" name="date_from" type="date" value="{{ filters.date_from }}">
+    </div>
+    <div class="field">
+      <label for="f-date-to">по</label>
+      <input id="f-date-to" name="date_to" type="date" value="{{ filters.date_to }}">
+    </div>
+    <div class="field">
+      <label for="f-date-by">Дата периода</label>
+      <select id="f-date-by" name="date_by">
+        <option value="received" {% if filters.date_by == 'received' %}selected{% endif %}>по дате поступления</option>
+        <option value="order" {% if filters.date_by == 'order' %}selected{% endif %}>по дате заявки</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="f-stage">Стадия</label>
+      <select id="f-stage" name="stage">
+        <option value="">все</option>
+        {% for st in reestr_stages %}
+        <option value="{{ st.code }}" {% if filters.stage == st.code %}selected{% endif %}>{{ st.label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="f-customer">Заказчик</label>
+      <input id="f-customer" name="customer" type="text" value="{{ filters.customer }}" placeholder="Название организации">
+    </div>
+    <div class="field">
+      <label for="f-carrier">Перевозчик</label>
+      <input id="f-carrier" name="carrier" type="text" value="{{ filters.carrier }}" placeholder="Перевозчик">
+    </div>
+    <div class="field">
+      <label for="f-driver">Водитель</label>
+      <input id="f-driver" name="driver" type="text" value="{{ filters.driver }}" placeholder="ФИО водителя">
+    </div>
+    <div class="field">
+      <label for="f-tn">ТН</label>
+      <select id="f-tn" name="tn">
+        <option value="">все</option>
+        <option value="yes" {% if filters.tn == 'yes' %}selected{% endif %}>да</option>
+        <option value="no" {% if filters.tn == 'no' %}selected{% endif %}>нет</option>
+      </select>
+    </div>
+    <div class="reestr-filter-actions">
+      <button class="btn" type="submit">Показать</button>
+      <a class="btn ghost" href="{{ reestr_reset_href }}">Сбросить</a>
+      <a class="btn ghost" href="{{ reestr_all_href }}">Все даты</a>
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <div class="reestr-totals">
+    <span>Пришло <b>{{ totals.total }}</b></span>
+    <span class="mut" aria-hidden="true">·</span>
+    <span>В работе <b>{{ totals.taken }}</b></span>
+    <span class="mut" aria-hidden="true">·</span>
+    <span>Сумма <b>{{ totals.amount_sum_label }}</b> <span class="mut">(без суммы: {{ totals.amount_missing }})</span></span>
+  </div>
+  <div class="filters" aria-label="Стадии реестра">
+    <a class="f {% if not filters.stage %}on{% endif %}" href="{{ stage_href('') }}">Все · {{ totals.total }}</a>
+    {% for st in reestr_stages %}
+    <a class="f st-{{ st.code }} {% if filters.stage == st.code %}is-on{% endif %}" href="{{ stage_href(st.code) }}">{{ st.label }} · {{ totals.by_stage.get(st.code, 0) }}</a>
+    {% endfor %}
+  </div>
+</div>
+
+<div class="card">
+  <div class="split reestr-table-bar">
+    <span class="mut">Показаны {{ pager.start }}–{{ pager.stop }} из {{ pager.total }}</span>
+    <a class="btn small ghost reestr-excel-inline" href="{{ export_href }}">Скачать Excel</a>
+  </div>
+  {% if not rows %}
+  <div class="reestr-empty">
+    <p><b>Заявок за выбранный период нет.</b></p>
+    <p class="mut">Попробуйте изменить период или <a href="{{ reestr_reset_href }}">сбросить фильтры</a>{% if filters.date_from or filters.date_to %} (или <a href="{{ reestr_all_href }}">показать все даты</a>){% endif %}.</p>
+  </div>
+  {% else %}
+  <div class="reestr-table-wrap" tabindex="0" role="region" aria-labelledby="reestr-caption">
+    <table class="reestr-table">
+      <caption id="reestr-caption" class="vh">Реестр заявок по 17 полям</caption>
+      <thead>
+        <tr>
+          <th>№ дела</th>
+          {% if settings.pair_mode_customer == 'joined' %}
+          <th>1–2. Заявка заказчика</th>
+          {% else %}
+          <th>1. № заявки заказчика</th>
+          <th>2. Дата заявки</th>
+          {% endif %}
+          <th>3. Заказчик</th>
+          <th>4. ИНН заказчика</th>
+          <th>5. Юр. адрес заказчика</th>
+          <th>6. Маршрут</th>
+          <th>7. Водитель</th>
+          <th>8. Авто</th>
+          <th>9. Сумма</th>
+          <th>10. Оплата</th>
+          <th>11. Почтовый адрес</th>
+          <th>12. id</th>
+          <th>13. Перевозчик</th>
+          <th>14. ИНН перевозчика</th>
+          {% if settings.pair_mode_ours == 'split' %}
+          <th>15а. № нашей заявки</th>
+          <th>15б. Дата нашей заявки</th>
+          {% else %}
+          <th>15. Наша заявка</th>
+          {% endif %}
+          <th>16. Просьбы заказчика</th>
+          <th>17. ТН отправлены</th>
+          <th>Стадия</th>
+          <th>Обновлено (МСК)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in rows %}
+        <tr>
+          <td class="nowrap">
+            <a class="num" href="{{ r.package_href or r.card_href }}">{{ r.number }}</a>
+            <div class="src"><a href="{{ r.card_href }}">{% if can_write %}Править{% else %}Карточка{% endif %}</a></div>
+          </td>
+          {% if settings.pair_mode_customer == 'joined' %}
+          <td>{{ show_cell(r.customer_order_joined, 'f01_order_no', r.unparsed, r.manual) }}</td>
+          {% else %}
+          <td>{{ show_cell(r.f01_order_no, 'f01_order_no', r.unparsed, r.manual) }}</td>
+          <td class="nowrap">{{ show_cell(r.f02_order_date_label, 'f02_order_date', r.unparsed, r.manual) }}</td>
+          {% endif %}
+          <td>{{ show_cell(r.f03_customer, 'f03_customer', r.unparsed, r.manual) }}</td>
+          <td class="nowrap">{{ show_cell(r.f04_customer_inn, 'f04_customer_inn', r.unparsed, r.manual) }}</td>
+          <td>{{ show_cell(r.f05_customer_addr, 'f05_customer_addr', r.unparsed, r.manual) }}</td>
+          <td>{{ show_cell(r.f06_route, 'f06_route', r.unparsed, r.manual) }}</td>
+          <td>{{ show_cell(r.f07_driver, 'f07_driver', r.unparsed, r.manual) }}</td>
+          <td class="nowrap">{{ show_cell(r.f08_vehicle, 'f08_vehicle', r.unparsed, r.manual) }}</td>
+          <td class="nowrap">{% if r.f09_amount_label %}<b>{{ r.f09_amount_label }}</b>{% else %}<span class="unparsed">не разобрано</span>{% endif %}</td>
+          <td>{{ show_cell(r.f10_payment, 'f10_payment', r.unparsed, r.manual) }}</td>
+          <td>{{ show_cell(r.f11_postal_addr, 'f11_postal_addr', r.unparsed, r.manual) }}</td>
+          <td class="nowrap">{{ show_cell(r.id_display, 'f12_ext_id', r.unparsed, r.manual) }}</td>
+          <td>{{ show_cell(r.f13_carrier, 'f13_carrier', r.unparsed, r.manual) }}</td>
+          <td class="nowrap">{{ show_cell(r.f14_carrier_inn, 'f14_carrier_inn', r.unparsed, r.manual) }}</td>
+          {% if settings.pair_mode_ours == 'split' %}
+          <td class="nowrap">{{ show_cell(r.f15_our_order_no, 'f15_our_order_no', r.unparsed, r.manual) }}</td>
+          <td class="nowrap">{{ show_cell(r.f15_our_order_date_label, 'f15_our_order_date', r.unparsed, r.manual) }}</td>
+          {% else %}
+          <td class="nowrap">{{ show_cell(r.our_order_joined, 'f15_our_order_no', r.unparsed, r.manual) }}</td>
+          {% endif %}
+          <td>{{ show_cell(r.f16_requests, 'f16_requests', r.unparsed, r.manual) }}</td>
+          <td class="nowrap">
+            {{ r.tn_label }}
+            {% if r.tn_sent_label %}<div class="src">{{ r.tn_sent_label }}</div>{% endif %}
+          </td>
+          <td class="nowrap"><span class="chip st-{{ r.reestr_stage }}">{{ r.stage_label }}</span></td>
+          <td class="nowrap">{{ r.updated_label }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <nav class="pager" aria-label="Страницы реестра">
+    {% if pager.prev %}<a href="{{ pager.prev }}">Назад</a>{% endif %}
+    <span>Страница {{ pager.page }} из {{ pager.pages }}</span>
+    {% if pager.next %}<a href="{{ pager.next }}">Дальше</a>{% endif %}
+  </nav>
+  {% endif %}
+</div>
+
+{% if can_admin %}
+<div class="card" id="reestr-settings">
+  <h2>Настройки реестра и Excel</h2>
+  <p class="mut">Доступно администратору. Действует на отображение таблицы и выгрузку Excel.</p>
+  <form class="reestr-filters" method="post" action="/reestr/settings">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if demo_query %}<input type="hidden" name="demo" value="1">{% endif %}
+    <div class="field">
+      <label for="s-close-hour">Час закрытия дня (МСК)</label>
+      <input id="s-close-hour" name="close_hour" type="text" value="{{ settings.close_hour }}" placeholder="19:00" maxlength="5">
+    </div>
+    <div class="field">
+      <label for="s-id-source">Источник колонки 12 «id»</label>
+      <select id="s-id-source" name="id_source">
+        {% for val, label in settings_labels.id_source %}
+        <option value="{{ val }}" {% if settings.id_source == val %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="s-pair-customer">Колонки 1–2 (заявка заказчика)</label>
+      <select id="s-pair-customer" name="pair_mode_customer">
+        {% for val, label in settings_labels.pair_mode_customer %}
+        <option value="{{ val }}" {% if settings.pair_mode_customer == val %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="s-pair-ours">Колонка 15 (наша заявка)</label>
+      <select id="s-pair-ours" name="pair_mode_ours">
+        {% for val, label in settings_labels.pair_mode_ours %}
+        <option value="{{ val }}" {% if settings.pair_mode_ours == val %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="s-default-period">Период по умолчанию</label>
+      <select id="s-default-period" name="default_period">
+        {% for val, label in settings_labels.default_period %}
+        <option value="{{ val }}" {% if settings.default_period == val %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="reestr-filter-actions">
+      <button class="btn" type="submit">Сохранить настройки</button>
+    </div>
+  </form>
+</div>
+{% endif %}
+{% endif %}
+{% endblock %}

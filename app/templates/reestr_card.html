@@ -1,0 +1,197 @@
+{% extends "base.html" %}
+{% block title %}ATI Delivery · CRM — {{ item.number }} (реестр){% endblock %}
+
+{% macro field_hint(col, item) -%}
+  {%- if col in item.manual %} <span class="reestr-tag manual">вручную</span>{%- endif -%}
+  {%- if col in item.unparsed %} <span class="reestr-tag unparsed">не разобрано</span>{%- endif -%}
+{%- endmacro %}
+
+{% block body %}
+{% if demo_mode %}
+<div class="banner" role="status">Демо-режим: изменения сохраняются только в памяти (бэкенд <code>app.reestr</code> не подключён).</div>
+{% endif %}
+<div class="card split">
+  <div>
+    <div class="mut">
+      <a href="{{ reestr_href }}">← Реестр заявок</a>
+      {% if item.package_href %}
+      · <a href="{{ item.package_href }}">Карточка пакета {{ item.number }}</a>
+      {% else %}
+      · <span>пакет CRM не привязан</span>
+      {% endif %}
+    </div>
+    <h1>Дело {{ item.number }}{% if item.f06_route %} · {{ item.f06_route }}{% endif %}</h1>
+    <p class="mut">
+      Поступило (МСК): {{ item.received_label }}
+      · Обновлено (МСК): {{ item.last_change_label }}
+      · Источник: {{ item.source }}
+    </p>
+    <span class="chip st-{{ item.reestr_stage }}">{{ item.stage_label }}</span>
+  </div>
+  {% if can_admin and not confirm_delete %}
+  <div>
+    <a class="btn danger ghost" href="{{ delete_confirm_href }}">Удалить</a>
+  </div>
+  {% endif %}
+</div>
+
+{% if confirm_delete and can_admin %}
+<div class="card warn" role="region" aria-label="Подтверждение удаления">
+  <h2>Удалить дело {{ item.number }} из реестра?</h2>
+  <p class="mut">Удаление мягкое: строка скроется из таблицы и выгрузки Excel, история сохранится в журнале.</p>
+  <form class="haul" method="post" action="{{ delete_action }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="confirm" value="yes">
+    {% if demo_query %}<input type="hidden" name="demo" value="1">{% endif %}
+    <button class="btn danger" type="submit">Подтвердить удаление</button>
+    <a class="btn ghost" href="{{ item.card_href }}">Отмена</a>
+  </form>
+</div>
+{% endif %}
+
+<div class="card">
+  {% if can_write %}
+  <h2>Править поля реестра (1–17)</h2>
+  <p class="mut">Поля, сохранённые вручную, защищены от перезаписи роботом. Каждое изменение фиксируется в журнале.</p>
+  <form method="post" action="{{ edit_action }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="updated_at" value="{{ form_version }}">
+    {% if demo_query %}<input type="hidden" name="demo" value="1">{% endif %}
+    <div class="fields">
+      <div class="field">
+        <label for="f01_order_no">1. Номер заявки заказчика{{ field_hint('f01_order_no', item) }}</label>
+        <input id="f01_order_no" name="f01_order_no" type="text" value="{{ form_data.f01_order_no }}" maxlength="500">
+      </div>
+      <div class="field">
+        <label for="f02_order_date">2. Дата заявки заказчика{{ field_hint('f02_order_date', item) }}</label>
+        <input id="f02_order_date" name="f02_order_date" type="date" value="{{ form_data.f02_order_date }}">
+      </div>
+      <div class="field">
+        <label for="f03_customer">3. Организация (заказчик){{ field_hint('f03_customer', item) }}</label>
+        <input id="f03_customer" name="f03_customer" type="text" value="{{ form_data.f03_customer }}" maxlength="500">
+      </div>
+      <div class="field">
+        <label for="f04_customer_inn">4. ИНН заказчика{{ field_hint('f04_customer_inn', item) }}</label>
+        <input id="f04_customer_inn" name="f04_customer_inn" type="text" value="{{ form_data.f04_customer_inn }}" maxlength="500">
+      </div>
+      <div class="field wide">
+        <label for="f05_customer_addr">5. Юридический адрес заказчика{{ field_hint('f05_customer_addr', item) }}</label>
+        <input id="f05_customer_addr" name="f05_customer_addr" type="text" value="{{ form_data.f05_customer_addr }}" maxlength="500">
+      </div>
+      <div class="field wide">
+        <label for="f06_route">6. Маршрут{{ field_hint('f06_route', item) }}</label>
+        <input id="f06_route" name="f06_route" type="text" value="{{ form_data.f06_route }}" maxlength="500">
+      </div>
+      <div class="field">
+        <label for="f07_driver">7. Водитель{{ field_hint('f07_driver', item) }}</label>
+        <input id="f07_driver" name="f07_driver" type="text" value="{{ form_data.f07_driver }}" maxlength="500">
+      </div>
+      <div class="field">
+        <label for="f08_vehicle">8. Авто{{ field_hint('f08_vehicle', item) }}</label>
+        <input id="f08_vehicle" name="f08_vehicle" type="text" value="{{ form_data.f08_vehicle }}" maxlength="500">
+      </div>
+      <div class="field">
+        <label for="f09_amount_rub">9. Сумма, ₽ (пусто = не разобрано){{ field_hint('f09_amount_rub', item) }}</label>
+        <input id="f09_amount_rub" name="f09_amount_rub" type="text" value="{{ '' if form_data.f09_amount_rub is none else form_data.f09_amount_rub }}" placeholder="100000">
+      </div>
+      <div class="field">
+        <label for="f10_payment">10. Сроки / форма оплаты{{ field_hint('f10_payment', item) }}</label>
+        <input id="f10_payment" name="f10_payment" type="text" value="{{ form_data.f10_payment }}" maxlength="500">
+      </div>
+      <div class="field wide">
+        <label for="f11_postal_addr">11. Почтовый адрес{{ field_hint('f11_postal_addr', item) }}</label>
+        <input id="f11_postal_addr" name="f11_postal_addr" type="text" value="{{ form_data.f11_postal_addr }}" maxlength="500">
+      </div>
+      <div class="field">
+        <label for="f12_ext_id">12. id (номер груза ATI / внешний){{ field_hint('f12_ext_id', item) }}</label>
+        <input id="f12_ext_id" name="f12_ext_id" type="text" value="{{ form_data.f12_ext_id }}" maxlength="500">
+      </div>
+      <div class="field">
+        <label for="f13_carrier">13. Перевозчик{{ field_hint('f13_carrier', item) }}</label>
+        <input id="f13_carrier" name="f13_carrier" type="text" value="{{ form_data.f13_carrier }}" maxlength="500">
+      </div>
+      <div class="field">
+        <label for="f14_carrier_inn">14. ИНН перевозчика{{ field_hint('f14_carrier_inn', item) }}</label>
+        <input id="f14_carrier_inn" name="f14_carrier_inn" type="text" value="{{ form_data.f14_carrier_inn }}" maxlength="500">
+      </div>
+      <div class="field">
+        <label for="f15_our_order_no">15а. Номер нашей заявки{{ field_hint('f15_our_order_no', item) }}</label>
+        <input id="f15_our_order_no" name="f15_our_order_no" type="text" value="{{ form_data.f15_our_order_no }}" maxlength="500">
+      </div>
+      <div class="field">
+        <label for="f15_our_order_date">15б. Дата нашей заявки{{ field_hint('f15_our_order_date', item) }}</label>
+        <input id="f15_our_order_date" name="f15_our_order_date" type="date" value="{{ form_data.f15_our_order_date }}">
+      </div>
+      <div class="field wide">
+        <label for="f16_requests">16. Просьбы заказчика{{ field_hint('f16_requests', item) }}</label>
+        <textarea id="f16_requests" name="f16_requests" maxlength="500">{{ form_data.f16_requests }}</textarea>
+      </div>
+      <div class="field wide">
+        <label class="check" for="f17_tn_sent">
+          <input id="f17_tn_sent" name="f17_tn_sent" type="checkbox" value="1" {% if form_data.f17_tn_sent %}checked{% endif %}>
+          <span>17. ТН отправлены{% if item.tn_sent_label %} (отмечено {{ item.tn_sent_label }} МСК){% endif %}</span>
+        </label>
+      </div>
+    </div>
+    <div class="haul">
+      <button class="btn" type="submit">Сохранить</button>
+      <a class="btn ghost" href="{{ item.card_href }}">Обновить карточку</a>
+      <a class="btn ghost" href="{{ reestr_href }}">Назад к реестру</a>
+    </div>
+  </form>
+  {% else %}
+  <h2>Поля реестра (1–17)</h2>
+  <p class="mut">Режим только просмотра: редактирование доступно диспетчеру и администратору.</p>
+  <dl class="profile">
+    <dt>1. Номер заявки заказчика</dt><dd>{{ item.f01_order_no or 'не разобрано' }}</dd>
+    <dt>2. Дата заявки заказчика</dt><dd>{{ item.f02_order_date_label or 'не разобрано' }}</dd>
+    <dt>3. Организация (заказчик)</dt><dd>{{ item.f03_customer or 'не разобрано' }}</dd>
+    <dt>4. ИНН заказчика</dt><dd>{{ item.f04_customer_inn or 'не разобрано' }}</dd>
+    <dt>5. Юридический адрес</dt><dd>{{ item.f05_customer_addr or 'не разобрано' }}</dd>
+    <dt>6. Маршрут</dt><dd>{{ item.f06_route or 'не разобрано' }}</dd>
+    <dt>7. Водитель</dt><dd>{{ item.f07_driver or 'не разобрано' }}</dd>
+    <dt>8. Авто</dt><dd>{{ item.f08_vehicle or 'не разобрано' }}</dd>
+    <dt>9. Сумма</dt><dd>{{ item.f09_amount_label or 'не разобрано' }}</dd>
+    <dt>10. Сроки / форма оплаты</dt><dd>{{ item.f10_payment or 'не разобрано' }}</dd>
+    <dt>11. Почтовый адрес</dt><dd>{{ item.f11_postal_addr or 'не разобрано' }}</dd>
+    <dt>12. id</dt><dd>{{ item.id_display or '—' }}</dd>
+    <dt>13. Перевозчик</dt><dd>{{ item.f13_carrier or 'не разобрано' }}</dd>
+    <dt>14. ИНН перевозчика</dt><dd>{{ item.f14_carrier_inn or 'не разобрано' }}</dd>
+    <dt>15. Наша заявка</dt><dd>{{ item.our_order_joined or '—' }}</dd>
+    <dt>16. Просьбы заказчика</dt><dd>{{ item.f16_requests or '—' }}</dd>
+    <dt>17. ТН отправлены</dt><dd>{{ item.tn_label }}</dd>
+  </dl>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Журнал изменений</h2>
+  {% if logs %}
+  <div class="table-wrap" tabindex="0" role="region" aria-labelledby="log-caption">
+    <table>
+      <caption id="log-caption" class="vh">Журнал изменений строки реестра</caption>
+      <thead>
+        <tr>
+          <th>Время (МСК)</th>
+          <th>Кто</th>
+          <th>Поле</th>
+          <th>Было → стало</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for entry in logs %}
+        <tr>
+          <td data-label="Время (МСК)" class="nowrap">{{ entry.at_label }}</td>
+          <td data-label="Кто">{{ entry.actor }} <span class="mut">({{ entry.via }})</span></td>
+          <td data-label="Поле">{{ entry.field_label }}</td>
+          <td data-label="Было → стало" class="reestr-diff">{{ entry.old_label }} → <b>{{ entry.new_label }}</b></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="mut">Изменений по этой записи пока нет.</p>
+  {% endif %}
+</div>
+{% endblock %}

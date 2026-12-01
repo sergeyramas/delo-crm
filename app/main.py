@@ -17,6 +17,7 @@ from app.config import Settings
 from app.db import Database
 from app.logic import ApiError
 from app.parties import backfill
+from app.reestr_ui import router as reestr_ui_router
 from app.ui import router as ui_router
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,6 +104,7 @@ def create_app() -> FastAPI:
 
     app.include_router(api_router)
     app.include_router(carrier_pages_router)
+    app.include_router(reestr_ui_router)
     app.include_router(ui_router)
     app.mount("/static", StaticFiles(directory=str(ROOT / "app" / "static")), name="static")
     return app
