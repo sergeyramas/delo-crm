@@ -1418,6 +1418,47 @@ def _conflict_diffs(fresh_item: dict, parsed: dict, raw_form: dict) -> list[dict
     return diffs
 
 
+def _raw_conflict_diffs(fresh_item: dict, form) -> list[dict]:
+    """Сравнивает отправленные строковые поля с актуальной записью без разбора сумм и дат."""
+    diffs: list[dict] = []
+    for key in ALL_EDIT_FIELDS:
+        if key == "f17_tn_sent":
+            cur_val = 1 if int(fresh_item.get(key) or 0) == 1 else 0
+            if key not in form and not cur_val:
+                continue
+            sub_val = 1 if _form_last(form, key).strip() in {"1", "on", "true", "yes"} else 0
+            if cur_val != sub_val:
+                diffs.append({
+                    "field": key,
+                    "label": FIELD_LABELS.get(key, key),
+                    "current": "да" if cur_val else "нет",
+                    "submitted": "да" if sub_val else "нет",
+                })
+            continue
+        if key not in form:
+            continue
+        sub_raw = _form_last(form, key).replace("\x00", "").strip()
+        if key == "f09_amount_rub":
+            cur_amt = fresh_item.get(key)
+            cur_raw = "" if cur_amt in (None, "") else str(int(cur_amt))
+            cur_label = _format_conflict_value(key, cur_amt)
+        elif key in {"f02_order_date", "f15_our_order_date"}:
+            cur_raw = str(fresh_item.get(key) or "")
+            cur_label = _format_conflict_value(key, cur_raw)
+        else:
+            cur_raw = str(fresh_item.get(key) or "")
+            cur_label = cur_raw or "—"
+        if sub_raw != cur_raw:
+            sub_label = (sub_raw[:500] + "…") if len(sub_raw) > 500 else (sub_raw or "—")
+            diffs.append({
+                "field": key,
+                "label": FIELD_LABELS.get(key, key),
+                "current": cur_label,
+                "submitted": sub_label,
+            })
+    return diffs
+
+
 def _card_ctx(
     request: Request,
     item: dict,
@@ -1521,11 +1562,16 @@ def _parse_edit_form(form) -> tuple[dict, dict, str]:
         if not re.fullmatch(r"[0-9]+", cleaned):
             if not err:
                 err = "Сумма должна быть целым неотрицательным числом."
-        elif len(cleaned.lstrip("0") or "0") > 9 or int(cleaned) > 100_000_000:
+        elif len(cleaned) > 64:
             if not err:
                 err = "Сумма слишком велика (максимум 100 000 000 ₽)."
         else:
-            parsed["f09_amount_rub"] = int(cleaned)
+            significant = cleaned.lstrip("0") or "0"
+            if len(significant) > 9 or int(significant) > 100_000_000:
+                if not err:
+                    err = "Сумма слишком велика (максимум 100 000 000 ₽)."
+            else:
+                parsed["f09_amount_rub"] = int(significant)
 
     tn_val = 1 if _form_last(form, "f17_tn_sent").strip() in {"1", "on", "true", "yes"} else 0
     raw_form["f17_tn_sent"] = tn_val
@@ -1550,9 +1596,7 @@ async def page_reestr_edit(request: Request, number: str):
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
     item, logs = loaded
 
-    submitted_token = _form_last(form, "edit_token").strip()
-    parsed, raw_form, err = _parse_edit_form(form)
-
+    submitted_token = _form_last(form, "edit_token")
     if not _verify_edit_token(item, submitted_token):
         ctx = _card_ctx(
             request,
@@ -1561,10 +1605,12 @@ async def page_reestr_edit(request: Request, number: str):
             mode=mode,
             demo_query=demo_query,
             conflict=True,
-            conflict_diffs=_conflict_diffs(item, parsed, raw_form),
+            conflict_diffs=_raw_conflict_diffs(item, form),
             err="Дело изменено, обновите страницу.",
         )
         return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=409)
+
+    parsed, raw_form, err = _parse_edit_form(form)
 
     if err:
         ctx = _card_ctx(
@@ -1635,12 +1681,29 @@ async def page_reestr_delete(request: Request, number: str):
     if mode == "unavailable":
         return _unavailable_card_response(request)
 
-    submitted_token = _form_last(form, "edit_token").strip()
+    loaded = _load_card_or_404(request, number, mode=mode, mod=mod, demo_query=demo_query)
+    if loaded is None:
+        ctx = base_ctx(request, "reestr")
+        return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+    item, logs = loaded
+
+    submitted_token = _form_last(form, "edit_token")
+    if not _verify_edit_token(item, submitted_token):
+        ctx = _card_ctx(
+            request,
+            item,
+            logs,
+            mode=mode,
+            demo_query=demo_query,
+            conflict=True,
+            err="Дело изменено, обновите страницу.",
+        )
+        return templates.TemplateResponse(request, "reestr_card.html", ctx, status_code=409)
+
     try:
-        _, _, canon = canonical_number(number)
         _delete_case(
             request,
-            canon,
+            item["number"],
             actor_name(request),
             edit_token=submitted_token,
             mode=mode,

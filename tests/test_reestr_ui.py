@@ -1041,3 +1041,101 @@ def test_reestr_non_ascii_or_malformed_token_returns_409(client, monkeypatch):
     assert row["f01_order_no"] == "Т-777"
     assert row["f09_amount_rub"] == 100000
     assert row["deleted_at"] == ""
+
+
+def test_reestr_token_checked_before_amount_parse_and_without_strip(client, monkeypatch):
+    _setup_sqlite_reestr(client, monkeypatch)
+
+    card1 = client.get("/reestr/Д-2026-0777")
+    assert card1.status_code == 200
+    t1 = _extract_edit_token(card1.text)
+    token = client.cookies["delo_csrf"]
+
+    base = {
+        "csrf": token,
+        "f01_order_no": "Т-777",
+        "f02_order_date": "2026-12-01",
+        "f03_customer": "ООО Реальный БД",
+        "f09_amount_rub": "100000",
+    }
+
+    # Делаем одну правку, чтобы t1 стал устаревшим, а t2 — актуальным
+    save1 = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**base, "edit_token": t1, "f09_amount_rub": "150000"},
+        follow_redirects=True,
+    )
+    assert save1.status_code == 200
+    t2 = _extract_edit_token(save1.text)
+    assert t2 != t1
+
+    zeroes_5000 = "0" * 5000
+
+    # 1. 5000 нулей в сумме + нет токена -> 409 (не 500 ValueError)
+    for missing_extra in ({}, {"edit_token": ""}):
+        r_no_tok = client.post(
+            "/reestr/Д-2026-0777/edit",
+            data={**base, **missing_extra, "f09_amount_rub": zeroes_5000},
+        )
+        assert r_no_tok.status_code == 409
+        _assert_no_conflict_resubmit_form(r_no_tok.text, t1, t2)
+
+    # 2. 5000 нулей в сумме + устаревший токен -> 409 (не 500 ValueError)
+    r_stale_zeroes = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**base, "edit_token": t1, "f09_amount_rub": zeroes_5000},
+    )
+    assert r_stale_zeroes.status_code == 409
+    _assert_no_conflict_resubmit_form(r_stale_zeroes.text, t1, t2)
+
+    # 3. Актуальный токен с неразрывным пробелом / пробелами -> 409 (без strip) для edit и delete
+    for padded_tok in (
+        f"{t2}\u00a0",
+        f"\u00a0{t2}",
+        f"{t2} ",
+        f" {t2}",
+        f"{t2}\n",
+        f"{t2}\t",
+    ):
+        r_pad_edit = client.post(
+            "/reestr/Д-2026-0777/edit",
+            data={**base, "edit_token": padded_tok, "f09_amount_rub": "777000"},
+        )
+        assert r_pad_edit.status_code == 409
+        _assert_no_conflict_resubmit_form(r_pad_edit.text, t2)
+
+        r_pad_del = client.post(
+            "/reestr/Д-2026-0777/delete",
+            data={"csrf": token, "confirm": "yes", "edit_token": padded_tok},
+        )
+        assert r_pad_del.status_code == 409
+        _assert_no_conflict_resubmit_form(r_pad_del.text, t2)
+
+    # 4. Валидный токен + реально плохое поле -> 422 (как раньше), включая 5000 нулей без 500
+    for bad_fields in (
+        {"f09_amount_rub": "нечисло"},
+        {"f02_order_date": "2026-99-99"},
+        {"f09_amount_rub": zeroes_5000},
+    ):
+        r_bad_field = client.post(
+            "/reestr/Д-2026-0777/edit",
+            data={**base, "edit_token": t2, **bad_fields},
+        )
+        assert r_bad_field.status_code == 422
+        assert _extract_edit_token(r_bad_field.text) == t2
+
+    # 5. Актуальный токен без мусора -> 303 и данные сохраняются
+    r_ok = client.post(
+        "/reestr/Д-2026-0777/edit",
+        data={**base, "edit_token": t2, "f01_order_no": "Т-777-ЧИСТЫЙ", "f09_amount_rub": "175000"},
+        follow_redirects=False,
+    )
+    assert r_ok.status_code == 303
+
+    row_after = client.app.state.db.one(
+        "SELECT version, f01_order_no, f09_amount_rub, deleted_at FROM reestr_cases WHERE number = 'Д-2026-0777'"
+    )
+    assert row_after["version"] == 3
+    assert row_after["f01_order_no"] == "Т-777-ЧИСТЫЙ"
+    assert row_after["f09_amount_rub"] == 175000
+    assert row_after["deleted_at"] == ""
