@@ -395,6 +395,84 @@ CREATE INDEX IF NOT EXISTS idx_gps_drafts_party ON gps_drafts(party_id, id);
 CREATE INDEX IF NOT EXISTS idx_gps_polls_party ON gps_polls(party_id, id);
 """
 
+# Реестр заявок. Таблицы новые, колонки packages не меняются.
+# Откат — DROP этих трёх таблиц.
+REESTR_SQL = """
+CREATE TABLE IF NOT EXISTS reestr_cases (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  package_id       INTEGER UNIQUE REFERENCES packages(id),
+  number           TEXT    NOT NULL UNIQUE,
+  version          INTEGER NOT NULL DEFAULT 1,
+  crm_stage        TEXT    NOT NULL DEFAULT '',
+  f01_order_no     TEXT NOT NULL DEFAULT '',
+  f02_order_date   TEXT NOT NULL DEFAULT '',
+  f03_customer     TEXT NOT NULL DEFAULT '',
+  f04_customer_inn TEXT NOT NULL DEFAULT '',
+  f05_customer_addr TEXT NOT NULL DEFAULT '',
+  f06_route        TEXT NOT NULL DEFAULT '',
+  f07_driver       TEXT NOT NULL DEFAULT '',
+  f08_vehicle      TEXT NOT NULL DEFAULT '',
+  f09_amount_rub   INTEGER,
+  f10_payment      TEXT NOT NULL DEFAULT '',
+  f11_postal_addr  TEXT NOT NULL DEFAULT '',
+  f12_ext_id       TEXT NOT NULL DEFAULT '',
+  f13_carrier      TEXT NOT NULL DEFAULT '',
+  f14_carrier_inn  TEXT NOT NULL DEFAULT '',
+  f15_our_order_no   TEXT NOT NULL DEFAULT '',
+  f15_our_order_date TEXT NOT NULL DEFAULT '',
+  f16_requests     TEXT NOT NULL DEFAULT '',
+  f17_tn_sent      INTEGER NOT NULL DEFAULT 0,
+  tn_sent_at       TEXT NOT NULL DEFAULT '',
+  reestr_stage     TEXT NOT NULL DEFAULT 'prinyata',
+  mirror_sent_at   TEXT NOT NULL DEFAULT '',
+  unparsed_json    TEXT NOT NULL DEFAULT '[]',
+  manual_json      TEXT NOT NULL DEFAULT '[]',
+  stage_times_json TEXT NOT NULL DEFAULT '{}',
+  owner            TEXT NOT NULL DEFAULT '',
+  source           TEXT NOT NULL DEFAULT 'robot',
+  received_at      TEXT NOT NULL,
+  last_change_at   TEXT NOT NULL,
+  deleted_at       TEXT NOT NULL DEFAULT '',
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_reestr_order_date ON reestr_cases(f02_order_date);
+CREATE INDEX IF NOT EXISTS ix_reestr_received   ON reestr_cases(received_at);
+CREATE INDEX IF NOT EXISTS ix_reestr_stage      ON reestr_cases(reestr_stage);
+CREATE INDEX IF NOT EXISTS ix_reestr_customer   ON reestr_cases(f03_customer);
+CREATE INDEX IF NOT EXISTS ix_reestr_carrier    ON reestr_cases(f13_carrier);
+CREATE INDEX IF NOT EXISTS ix_reestr_driver     ON reestr_cases(f07_driver);
+CREATE INDEX IF NOT EXISTS ix_reestr_tn         ON reestr_cases(f17_tn_sent);
+CREATE INDEX IF NOT EXISTS ix_reestr_deleted    ON reestr_cases(deleted_at);
+
+CREATE TABLE IF NOT EXISTS reestr_log (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  number    TEXT NOT NULL,
+  at        TEXT NOT NULL,
+  actor     TEXT NOT NULL,
+  via       TEXT NOT NULL,
+  field     TEXT NOT NULL,
+  old_value TEXT NOT NULL DEFAULT '',
+  new_value TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_reestr_log_number ON reestr_log(number, at);
+
+CREATE TABLE IF NOT EXISTS reestr_settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+"""
+
+SCHEMA = SCHEMA + REESTR_SQL
+
+REESTR_SETTING_DEFAULTS = (
+    ("close_hour", "19:00"),
+    ("id_source", "case_number"),
+    ("pair_mode_customer", "split"),
+    ("pair_mode_ours", "joined"),
+    ("default_period", "today"),
+)
+
 
 class Database:
     def __init__(self, settings: Settings) -> None:
@@ -445,6 +523,15 @@ class Database:
             self.conn.execute("ALTER TABLE drivers ADD COLUMN gps_invited_at TEXT NOT NULL DEFAULT ''")
         self.conn.execute(
             "INSERT OR IGNORE INTO expeditor (id, updated_at) VALUES (1, '')"
+        )
+        self._ensure_reestr()
+
+    def _ensure_reestr(self) -> None:
+        """Таблицы реестра и настройки по умолчанию. Повторный вызов ничего не затирает."""
+        self.conn.executescript(REESTR_SQL)
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO reestr_settings (key, value) VALUES (?, ?)",
+            REESTR_SETTING_DEFAULTS,
         )
 
     def q(self, sql: str, args: tuple = ()) -> list[dict]:

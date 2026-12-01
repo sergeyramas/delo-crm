@@ -74,16 +74,17 @@ def _basic_client(tmp_path, monkeypatch, *, demo: bool = True) -> TestClient:
 
 
 def test_reestr_no_silent_stub_without_flag(client):
+    # С подключённым app.reestr страница работает на реальной таблице: без ?demo=1
+    # никаких выдуманных строк и никакой тихой подмены.
     resp = client.get("/reestr")
-    assert resp.status_code == 503
-    assert 'role="alert"' in resp.text
+    assert resp.status_code == 200
     assert "Д-2026-0901" not in resp.text
     assert "ООО Тестовый заказчик" not in resp.text
-    assert "Бэкенд реестра не подключён" in resp.text
-    assert "/reestr?demo=1" in resp.text
+    assert "Бэкенд реестра не подключён" not in resp.text
+    assert "Демо-режим" not in resp.text
 
     card = client.get("/reestr/Д-2026-0901")
-    assert card.status_code == 503
+    assert card.status_code == 404
     assert "ООО Тестовый заказчик" not in card.text
 
     token = client.cookies["delo_csrf"]
@@ -91,7 +92,7 @@ def test_reestr_no_silent_stub_without_flag(client):
         "/reestr/Д-2026-0901/edit",
         data={"csrf": token, "f01_order_no": "Хак"},
     )
-    assert edit.status_code == 503
+    assert edit.status_code in (404, 409)
 
     # Явный ?demo=1 включает демо-режим без REESTR_DEMO=1
     demo_resp = client.get("/reestr?demo=1")
@@ -397,7 +398,7 @@ def test_reestr_optimistic_lock_two_cards_demo(client, monkeypatch):
 def _setup_sqlite_reestr(client, monkeypatch) -> None:
     with client.app.state.db.lock:
         client.app.state.db.conn.executescript("""
-            CREATE TABLE reestr_cases (
+            CREATE TABLE IF NOT EXISTS reestr_cases (
                 id INTEGER PRIMARY KEY,
                 package_id INTEGER,
                 number TEXT NOT NULL UNIQUE,
@@ -434,7 +435,7 @@ def _setup_sqlite_reestr(client, monkeypatch) -> None:
                 created_at TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL DEFAULT ''
             );
-            CREATE TABLE reestr_log (
+            CREATE TABLE IF NOT EXISTS reestr_log (
                 id INTEGER PRIMARY KEY,
                 number TEXT NOT NULL,
                 at TEXT NOT NULL,
@@ -444,14 +445,17 @@ def _setup_sqlite_reestr(client, monkeypatch) -> None:
                 old_value TEXT NOT NULL,
                 new_value TEXT NOT NULL
             );
-            CREATE TABLE reestr_settings (
+            CREATE TABLE IF NOT EXISTS reestr_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
-            INSERT INTO reestr_cases (
-                number, version, f01_order_no, f02_order_date, f03_customer, f09_amount_rub,
+            INSERT OR IGNORE INTO packages (number, year, seq, status, stage, source)
+            VALUES ('Д-2026-0777', 2026, 777, 'active', 'v_puti', 'manual');
+            INSERT OR REPLACE INTO reestr_cases (
+                package_id, number, version, f01_order_no, f02_order_date, f03_customer, f09_amount_rub,
                 reestr_stage, received_at, last_change_at, created_at, updated_at
             ) VALUES (
+                (SELECT id FROM packages WHERE number='Д-2026-0777'),
                 'Д-2026-0777', 1, 'Т-777', '2026-12-01', 'ООО Реальный БД', 100000,
                 'v_puti', '2026-12-01T10:00:00+03:00', '2026-12-01T10:00:00+03:00',
                 '2026-12-01T10:00:00+03:00', '2026-12-01T10:00:00+03:00'
@@ -643,6 +647,7 @@ def test_reestr_two_edits_same_second_185959_no_timestamp_shift(client, monkeypa
     assert all(l["at"] == expected_iso for l in demo_manual_logs)
 
     # 2. SQLite-режим: две правки подряд в 18:59:59
+    monkeypatch.delenv("REESTR_DEMO", raising=False)
     _setup_sqlite_reestr(client, monkeypatch)
     db_card = client.get("/reestr/Д-2026-0777")
     assert db_card.status_code == 200

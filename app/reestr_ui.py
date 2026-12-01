@@ -20,11 +20,12 @@ from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from app.domain import LIST_PAGE_SIZE, money
 from app.logic import ApiError, canonical_number
 from app.ui import (
+    ERRS,
     _form_last,
     _page_num,
     actor_name,
@@ -36,6 +37,17 @@ from app.ui import (
 )
 
 router = APIRouter()
+
+
+def _json_fail(exc: ApiError) -> JSONResponse:
+    return JSONResponse({"error": ERRS.get(exc.message, exc.message)}, status_code=exc.status)
+
+
+def _actor_login(request: Request) -> str:
+    user = getattr(request.state, "user", None)
+    if user and user.get("login"):
+        return str(user["login"])
+    return actor_name(request)
 
 MSK = timezone(timedelta(hours=3))
 # Секрет уровня процесса: после перезапуска старые токены редактирования/удаления недействительны (409).
@@ -758,11 +770,11 @@ def _reestr_backend(db):
 
 
 def _backend_mode(request: Request, form=None) -> tuple[str, object | None]:
+    if _demo_enabled(request, form):
+        return "demo", None
     mod = _reestr_backend(request.app.state.db)
     if mod is not None:
         return "db", mod
-    if _demo_enabled(request, form):
-        return "demo", None
     return "unavailable", None
 
 
@@ -838,12 +850,12 @@ def _get_case(request: Request, number: str, *, mode: str, mod) -> tuple[dict, l
     if mode != "db":
         raise ApiError(503, "Бэкенд реестра не подключён.")
     db = request.app.state.db
-    fn = getattr(mod, "get_reestr_case", None) or getattr(mod, "get_case", None)
+    fn = getattr(mod, "case_detail", None) or getattr(mod, "get_reestr_case", None) or getattr(mod, "get_case", None)
     if callable(fn):
         res = _call_with_db(fn, db, number)
         if isinstance(res, tuple):
             return res
-        return res, res.get("logs", [])
+        return res, res.get("log", res.get("logs", []))
     row = db.one("SELECT * FROM reestr_cases WHERE number = ? AND deleted_at = ''", (number,))
     if not row:
         raise ApiError(404, "Запись реестра не найдена.")
@@ -917,7 +929,7 @@ def _delete_case(
     if mode != "db":
         raise ApiError(503, "Бэкенд реестра не подключён.")
     db = request.app.state.db
-    fn = getattr(mod, "delete_reestr", None) or getattr(mod, "soft_delete_reestr", None)
+    fn = getattr(mod, "soft_delete", None) or getattr(mod, "delete_reestr", None) or getattr(mod, "soft_delete_reestr", None)
     if callable(fn):
         params = list(inspect.signature(fn).parameters.values())
         if params and params[0].name == "conn":
@@ -1299,21 +1311,22 @@ def page_reestr(request: Request):
 @router.post("/reestr/settings")
 async def page_reestr_settings(request: Request):
     form = await request.form()
-    check_csrf(request, form.get("csrf"))
-    require_admin(request)
+    try:
+        check_csrf(request, form.get("csrf"))
+        require_admin(request)
+    except ApiError as exc:
+        return _json_fail(exc)
 
     mode, mod = _backend_mode(request, form)
     demo_query = _demo_query_enabled(request, form)
     if mode == "unavailable":
         return _unavailable_reestr_response(request, demo_query=demo_query)
 
-    candidate = {
-        "close_hour": _form_last(form, "close_hour").strip(),
-        "id_source": _form_last(form, "id_source").strip(),
-        "pair_mode_customer": _form_last(form, "pair_mode_customer").strip(),
-        "pair_mode_ours": _form_last(form, "pair_mode_ours").strip(),
-        "default_period": _form_last(form, "default_period").strip(),
-    }
+    current_settings = _get_settings(request, mode=mode, mod=mod)
+    candidate = {}
+    for key in ("close_hour", "id_source", "pair_mode_customer", "pair_mode_ours", "default_period"):
+        raw = _form_last(form, key).strip()
+        candidate[key] = raw or str(current_settings.get(key, ""))
 
     err = ""
     if not _HOUR_RE.fullmatch(candidate["close_hour"]):
@@ -1497,6 +1510,48 @@ def _card_ctx(
     return ctx
 
 
+@router.get("/api/reestr")
+def api_reestr(request: Request):
+    mode, mod = _backend_mode(request)
+    if mode != "db":
+        raise ApiError(503, "Бэкенд реестра не подключён.")
+    with request.app.state.db.tx() as conn:
+        return mod.select_reestr(conn, dict(request.query_params))
+
+
+@router.get("/api/reestr/{number}")
+def api_reestr_one(request: Request, number: str):
+    mode, mod = _backend_mode(request)
+    if mode != "db":
+        raise ApiError(503, "Бэкенд реестра не подключён.")
+    with request.app.state.db.tx() as conn:
+        return mod.case_detail(conn, number)
+
+
+@router.get("/reestr/export.xlsx")
+def export_reestr(request: Request):
+    mode, mod = _backend_mode(request)
+    if mode != "db":
+        raise ApiError(503, "Бэкенд реестра не подключён.")
+    import app.reestr_xlsx as xlsx
+    moment = mod.now_msk()
+    with request.app.state.db.tx() as conn:
+        payload = mod.select_reestr(conn, dict(request.query_params), now=moment, paginate=False)
+    blob = xlsx.xlsx_bytes(
+        payload["items"],
+        payload["settings"],
+        now=moment,
+        date_from=payload["filters"]["date_from"],
+        date_to=payload["filters"]["date_to"],
+    )
+    filename = xlsx.export_filename(moment)
+    return Response(
+        content=blob,
+        media_type=xlsx.XLSX_MIME,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 # ВАЖНО ДЛЯ S3-6: маршрут @router.get("/reestr/export.xlsx") должен быть
 # объявлен ДО @router.get("/reestr/{number}"), иначе карточка перехватит
 # запрос выгрузки (number="export.xlsx") и вернёт 404.
@@ -1582,8 +1637,11 @@ def _parse_edit_form(form) -> tuple[dict, dict, str]:
 @router.post("/reestr/{number}/edit")
 async def page_reestr_edit(request: Request, number: str):
     form = await request.form()
-    check_csrf(request, form.get("csrf"))
-    require_writer(request)
+    try:
+        check_csrf(request, form.get("csrf"))
+        require_writer(request)
+    except ApiError as exc:
+        return _json_fail(exc)
 
     mode, mod = _backend_mode(request, form)
     demo_query = _demo_query_enabled(request, form)
@@ -1630,7 +1688,7 @@ async def page_reestr_edit(request: Request, number: str):
             request,
             item["number"],
             parsed,
-            actor_name(request),
+            _actor_login(request),
             edit_token=submitted_token,
             mode=mode,
             mod=mod,
@@ -1673,8 +1731,11 @@ async def page_reestr_edit(request: Request, number: str):
 @router.post("/reestr/{number}/delete")
 async def page_reestr_delete(request: Request, number: str):
     form = await request.form()
-    check_csrf(request, form.get("csrf"))
-    require_admin(request)
+    try:
+        check_csrf(request, form.get("csrf"))
+        require_admin(request)
+    except ApiError as exc:
+        return _json_fail(exc)
 
     mode, mod = _backend_mode(request, form)
     demo_query = _demo_query_enabled(request, form)
@@ -1704,7 +1765,7 @@ async def page_reestr_delete(request: Request, number: str):
         _delete_case(
             request,
             item["number"],
-            actor_name(request),
+            _actor_login(request),
             edit_token=submitted_token,
             mode=mode,
             mod=mod,
