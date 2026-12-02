@@ -67,8 +67,11 @@ cp .env.example .env
 ```sh
 .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/pytest -q
+.venv/bin/pytest -q tests/test_checklist_c1.py   # учебный чек-лист документов (C1)
 sh bin/smoke   # берёт .venv/bin/python, если он есть
 ```
+
+Учебные снимки чек-листа «0 из N» и «3 из N»: `tests/fixtures/c1-card-0-of-n.json`, `tests/fixtures/c1-card-3-of-n.json`. Описание API: `docs/C1-DOC-CHECKLIST.md`.
 
 `bin/smoke` поднимает пустую базу на свободном порту, шлёт inbound со свежим секретом и проверяет номер `Д-<текущий год>-0001` и статус `polucheno`. На дате 2026-11-06 это `Д-2026-0001`. Секрет smoke в файлы не пишет.
 
