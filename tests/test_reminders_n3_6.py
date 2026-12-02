@@ -631,6 +631,8 @@ def test_disabled_tick_without_sender_is_noop(db, monkeypatch):
 
 def test_complete_step_db_failure_keeps_at_most_once(db, monkeypatch):
     """Сбой записи status='sent' после успешного sender не возвращает шаг в pending."""
+    from app import reminders as reminders_mod
+
     settings = _settings(monkeypatch)
     _start(db)
     calls, sender = _recorder()
