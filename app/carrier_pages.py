@@ -34,7 +34,16 @@ from app.carriers import (
     update_driver,
     update_vehicle,
 )
-from app.checklist import can_access_carrier, can_access_client, require_carrier_access, require_client_access
+from app.checklist import (
+    MSG_PASSPORT_READ_CLOSED,
+    MSG_PASSPORT_UPLOAD_NO_CONSENT,
+    can_access_carrier,
+    can_access_client,
+    passport_file_read_allowed,  # noqa: F401
+    require_carrier_access,
+    require_client_access,
+    require_pd_file_readable,
+)
 from app.domain import fmt_dt, now_iso
 from app.logic import ApiError
 from app.ui import (
@@ -693,6 +702,9 @@ async def page_fleet_upload(request: Request, carrier_id: int):
                 driver_id=driver_id,
             )
     except ApiError as exc:
+        if exc.status == 403 and exc.message == MSG_PASSPORT_UPLOAD_NO_CONSENT:
+            # Паспорт без личного согласия водителя: файл не сохранён, явный HTTP 403.
+            return PlainTextResponse(exc.message, status_code=403)
         return _fail(exc, back, "scan")
     anchor = "" if "/vehicles/" in back or "/drivers/" in back else "#docs"
     return _redirect(back + "?note=saved" + anchor)
@@ -762,6 +774,12 @@ def page_fleet_file(request: Request, file_id: int):
                         require_carrier_access(conn, user, owner_carrier, need_pd=True)
                     except ApiError:
                         return forbidden
+                try:
+                    # Паспорт — только при действующем личном согласии владельца; ВУ (license / v-license) —
+                    # закрыт при needs_reconfirm / revoked и без владельца. Не отдаём никому, включая admin.
+                    require_pd_file_readable(conn, file_row)
+                except ApiError as exc:
+                    return PlainTextResponse(exc.message or MSG_PASSPORT_READ_CLOSED, status_code=403)
             try:
                 path, name, media = fleet_file_from_row(db.data_dir, file_row)
             except ApiError:

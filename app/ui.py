@@ -1073,6 +1073,8 @@ async def party_scan_upload(request: Request, party_id: int):
             blob,
         )
     except ApiError as exc:
+        if exc.status == 403 and exc.message not in {"csrf", "role"}:
+            return PlainTextResponse(exc.message, status_code=403)
         code = "csrf" if exc.message == "csrf" else ("role" if exc.message == "role" else "scan")
         return _redirect(f"/parties/{party_id}{suffix}", code)
     finally:
@@ -1098,7 +1100,9 @@ def party_scan_download(request: Request, party_id: int, kind: str, download: in
             return denied
     try:
         path, name, media = scan_file(request.app.state.db, party_id, kind)
-    except ApiError:
+    except ApiError as exc:
+        if exc.status == 403:
+            return PlainTextResponse(exc.message, status_code=403)
         ctx = base_ctx(request, "card")
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
     return FileResponse(
@@ -1111,21 +1115,49 @@ def party_scan_download(request: Request, party_id: int, kind: str, download: in
 
 
 KARTOCHKA_NAME = "kartochka-perevozchika.pdf"
+KARTOCHKA_PREFIX = "kartochka-perevozchika"
+
+
+def _is_kartochka_file(row: dict) -> bool:
+    """Любая версия PDF карточки перевозчика: kartochka-perevozchika[-<uuid>].pdf или файл с владельцем.
+
+    Каждая сборка пишет новый файл с уникальным суффиксом, поэтому ищем по префиксу, а не по точному имени.
+    """
+    basename = str(row.get("stored_name") or "").rsplit("/", 1)[-1]
+    if basename.startswith(KARTOCHKA_PREFIX) and basename.endswith(".pdf"):
+        return True
+    return row.get("carrier_id") is not None or row.get("driver_id") is not None
 
 
 def _kartochka_denied(request: Request, conn, row: dict) -> Response | None:
     """Собранная карточка перевозчика содержит ПД водителя: доступ как к ПД перевозчика и заявки.
 
-    Владелец — files.carrier_id (перевозчик на момент сборки), а не текущий перевозчик заявки:
-    после смены перевозчика старый PDF не наследует права нового. Если carrier_id не записан
-    (унаследованный PDF без подтверждённого владельца) или карточка перевозчика удалена — только admin.
+    Владелец — files.carrier_id и files.driver_id (перевозчик и водитель на момент сборки), а не текущие
+    у заявки: после смены перевозчика старый PDF не наследует права нового. Если driver_id не записан
+    (унаследованный PDF без подтверждённого водителя), водитель или перевозчик удалён, либо согласие
+    водителя не действует (none / needs_reconfirm / revoked) — 403 всем, даже admin. Проверка согласия
+    работает и без личного входа (AUTH_MODE=off, user is None).
     """
+    from app.checklist import driver_has_pd_consent
+
     if _proxy_without_user(request):
         return PlainTextResponse("Нужен вход под своей учётной записью.", status_code=401)
     user = getattr(request.state, "user", None)
+    forbidden = PlainTextResponse("Нет доступа к файлу.", status_code=403)
+    if not row.get("driver_id"):
+        return forbidden
+    driver_row = conn.execute("SELECT * FROM drivers WHERE id = ?", (int(row["driver_id"]),)).fetchone()
+    carrier_row = (
+        conn.execute("SELECT * FROM carriers WHERE id = ?", (int(row["carrier_id"]),)).fetchone()
+        if row.get("carrier_id")
+        else None
+    )
+    driver = dict(driver_row) if driver_row is not None else None
+    carrier = dict(carrier_row) if carrier_row is not None else None
+    if driver is None or carrier is None or not driver_has_pd_consent(conn, carrier, driver):
+        return forbidden
     if user is None:
         return None
-    forbidden = PlainTextResponse("Нет доступа к файлу.", status_code=403)
     package = conn.execute(
         "SELECT id, carrier_id FROM packages WHERE id = ?",
         (row["package_id"],),
@@ -1158,7 +1190,7 @@ def download(request: Request, file_id: int):
             missing = True
         else:
             row = dict(found)
-            if str(row["stored_name"]).rsplit("/", 1)[-1] == KARTOCHKA_NAME:
+            if _is_kartochka_file(row):
                 denied = _kartochka_denied(request, conn, row)
                 if denied is not None:
                     return denied

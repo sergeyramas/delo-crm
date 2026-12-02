@@ -696,7 +696,7 @@ async def human_checklist_ati_absent(request: Request, carrier_id: int):
 @router.get("/api/carriers/{carrier_id}/checklist/files/{file_id}")
 def human_checklist_file(request: Request, carrier_id: int, file_id: int):
     from app.carriers import fleet_file_carrier_id, fleet_file_from_row
-    from app.checklist import require_carrier_access
+    from app.checklist import require_carrier_access, require_passport_file_readable
 
     user = require_human_user(request)
     db = request.app.state.db
@@ -709,6 +709,8 @@ def human_checklist_file(request: Request, carrier_id: int, file_id: int):
         owner = fleet_file_carrier_id(conn, file_row)
         if owner is None or owner != carrier_id:
             raise ApiError(403, "Файл принадлежит другому перевозчику.")
+        # Паспорт без действующего индивидуального согласия владельца файла (ADR-E §2.4) — 403.
+        require_passport_file_readable(conn, file_row)
         # Путь строим из той же строки, которую проверили: без повторного SELECT по file_id.
         path, name, media = fleet_file_from_row(db.data_dir, file_row)
     return FileResponse(

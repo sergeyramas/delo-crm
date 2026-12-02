@@ -713,7 +713,7 @@ def test_kartochka_pdf_stays_with_carrier_at_build_time(client):
     db = client.app.state.db
     row = db.one(
         "SELECT id, carrier_id FROM files WHERE package_id = ? AND stored_name LIKE ?",
-        (package["id"], "%kartochka-perevozchika.pdf"),
+        (package["id"], "%kartochka-perevozchika%"),
     )
     assert row is not None
     assert row["carrier_id"] == a
@@ -954,15 +954,15 @@ def test_legacy_kartochka_pdf_without_carrier_id_admin_only(client):
         headers=HEADERS,
         json={"actor": "test"},
     ).status_code == 200
-    # Симулируем унаследованный PDF из базы до миграции (carrier_id IS NULL).
+    # Симулируем унаследованный PDF из базы до миграции: без подтверждённого водителя и перевозчика.
     with client.app.state.db.tx() as conn:
         row = conn.execute(
-            "SELECT id FROM files WHERE package_id = ? AND stored_name LIKE '%kartochka-perevozchika.pdf'",
+            "SELECT id FROM files WHERE package_id = ? AND stored_name LIKE '%kartochka-perevozchika%'",
             (package["id"],),
         ).fetchone()
         assert row is not None
         file_id = int(row["id"])
-        conn.execute("UPDATE files SET carrier_id = NULL WHERE id = ?", (file_id,))
+        conn.execute("UPDATE files SET carrier_id = NULL, driver_id = NULL WHERE id = ?", (file_id,))
     # Смена перевозчика НЕ должна присваивать старому PDF неподтверждённого владельца.
     assert client.post(
         f"/s/packages/{package['id']}/assign",
@@ -970,7 +970,8 @@ def test_legacy_kartochka_pdf_without_carrier_id_admin_only(client):
         json={"carrier_id": b, "vehicle_id": vb, "driver_id": db_id},
     ).status_code == 200
     assert client.app.state.db.one("SELECT carrier_id FROM files WHERE id = ?", (file_id,))["carrier_id"] is None
+    # N1-3 r3: старый PDF без driver_id / carrier_id закрыт для ВСЕХ, включая admin, до пересборки.
     assert client.get(f"/files/{file_id}", auth=("disp_a", PASSWORD)).status_code == 403
     assert client.get(f"/files/{file_id}", auth=("disp_b", PASSWORD)).status_code == 403
     assert client.get(f"/files/{file_id}", auth=("oper", PASSWORD)).status_code == 403
-    assert client.get(f"/files/{file_id}", auth=(ADMIN, ADMIN_PASSWORD)).status_code == 200
+    assert client.get(f"/files/{file_id}", auth=(ADMIN, ADMIN_PASSWORD)).status_code == 403
