@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Request
-from fastapi.responses import Response
+from fastapi.responses import PlainTextResponse, Response
 
 from app.carriers import (
     add_negotiation,
@@ -21,7 +21,8 @@ from app.carriers import (
     delete_carrier,
     delete_driver,
     delete_vehicle,
-    fleet_file_path,
+    fleet_file_carrier_id,
+    fleet_file_from_row,
     list_carriers,
     list_negotiations,
     load_expeditor,
@@ -33,16 +34,29 @@ from app.carriers import (
     update_driver,
     update_vehicle,
 )
+from app.checklist import (
+    MSG_PASSPORT_READ_CLOSED,
+    MSG_PASSPORT_UPLOAD_NO_CONSENT,
+    can_access_carrier,
+    can_access_client,
+    passport_file_read_allowed,  # noqa: F401
+    require_carrier_access,
+    require_client_access,
+    require_pd_file_readable,
+)
 from app.domain import fmt_dt, now_iso
 from app.logic import ApiError
 from app.ui import (
     _form_last,
     _one,
+    _proxy_without_user,
     _read_upload,
     _redirect,
     actor_name,
     base_ctx,
+    check_carrier_acl,
     check_csrf,
+    check_package_acl,
     require_admin,
     require_writer,
     templates,
@@ -54,7 +68,7 @@ router = APIRouter()
 def _fail(exc: ApiError, path: str, fallback: str):
     if exc.message == "csrf":
         return _redirect(path, "csrf")
-    if exc.status == 403 or exc.message == "role":
+    if exc.status in (401, 403) or exc.message == "role":
         return _redirect(path, "role")
     text = exc.message or ""
     if exc.status == 413 or "PDF" in text or "файл" in text.lower() or "Файл" in text:
@@ -64,6 +78,34 @@ def _fail(exc: ApiError, path: str, fallback: str):
 
 def _user(request: Request):
     return getattr(request.state, "user", None)
+
+
+def _role(user) -> str:
+    return str((user or {}).get("role_code") or "").strip().lower()
+
+
+def _need_identity(request: Request) -> None:
+    """AUTH_MODE=proxy не передаёт личность и роль: запись без Basic-логина запрещена (401)."""
+    if _proxy_without_user(request):
+        raise ApiError(401, "Нужен вход под своей учётной записью.")
+
+
+def _carrier_denied(request: Request, carrier_id: int, *, need_pd: bool) -> Response | None:
+    """Отказ, если нельзя в эту карточку.
+
+    user is None: AUTH_MODE=off — локальный режим, не мешаем; AUTH_MODE=proxy — личности нет,
+    на ПДн-маршрутах (need_pd=True) отказываем (401).
+    """
+    user = _user(request)
+    if user is None:
+        if need_pd and _proxy_without_user(request):
+            return PlainTextResponse("Нужен вход под своей учётной записью.", status_code=401)
+        return None
+    with request.app.state.db.tx() as conn:
+        allowed = can_access_carrier(conn, user, carrier_id, need_pd=need_pd)
+    if allowed:
+        return None
+    return PlainTextResponse("Нет доступа к карточке перевозчика.", status_code=403)
 
 
 def safe_next(value: str) -> str:
@@ -123,12 +165,14 @@ def _store_vehicle_scan(conn, data_dir, carrier_id: int, vehicle_id: int, filena
         )
 
 
-def _after(conn, form, kind: str, new_id: int, carrier_id: int | None, moment: str) -> str:
+def _after(conn, form, kind: str, new_id: int, carrier_id: int | None, moment: str, request: Request | None = None) -> str:
     from app.carriers import attach_newcomer
 
     nxt = safe_next(_form_last(form, "next"))
     if nxt.startswith("/packages/"):
         package = open_package(conn, nxt.rsplit("/", 1)[-1])
+        if request is not None:
+            check_package_acl(request, conn, int(package["id"]))
         attach_newcomer(conn, package, kind, new_id, moment)
         return nxt + "?note=saved#haul"
     if kind == "carrier":
@@ -154,6 +198,9 @@ def page_carriers(request: Request):
     query = request.query_params.get("q", "")
     with request.app.state.db.tx() as conn:
         rows = list_carriers(conn, query, limit=50)
+        user = _user(request)
+        if user is not None and _role(user) == "dispatcher":
+            rows = [row for row in rows if can_access_carrier(conn, user, row["id"], need_pd=False)]
         expeditor = load_expeditor(conn)
     ctx = base_ctx(request, "carriers")
     ctx.update({"rows": rows, "q": query, "expeditor": expeditor})
@@ -174,15 +221,16 @@ async def page_carrier_create(request: Request):
     try:
         check_csrf(request, form.get("csrf"))
         require_writer(request)
+        _need_identity(request)
         filename, blob = await _maybe_file(form, "doc")
         moment = now_iso()
         with request.app.state.db.tx() as conn:
-            saved = create_carrier(conn, _carrier_payload(form), moment)
+            saved = create_carrier(conn, _carrier_payload(form), moment, owner_login=_owner_for(request))
             if blob:
                 save_fleet_file(
                     conn, request.app.state.db.data_dir, saved["id"], "doc", filename, blob, moment,
                 )
-            target = _after(conn, form, "carrier", saved["id"], saved["id"], moment)
+            target = _after(conn, form, "carrier", saved["id"], saved["id"], moment, request)
     except ApiError as exc:
         return _fail(exc, back, "carrier")
     return _redirect(target)
@@ -193,6 +241,12 @@ def page_vehicles(request: Request):
     query = request.query_params.get("q", "")
     with request.app.state.db.tx() as conn:
         rows = list_vehicles(conn, query)
+        user = _user(request)
+        if user is not None and _role(user) == "dispatcher":
+            rows = [
+                row for row in rows
+                if row.get("carrier_id") is None or can_access_carrier(conn, user, int(row["carrier_id"]), need_pd=False)
+            ]
     ctx = base_ctx(request, "carriers")
     ctx.update({"rows": rows, "q": query, "title": "Машины", "add_href": "/vehicles/new", "add_label": "+ Добавить машину"})
     return templates.TemplateResponse(request, "fleet_list.html", ctx)
@@ -229,9 +283,10 @@ async def page_vehicle_new_save(request: Request):
         filename, blob = await _maybe_file(form, "sts")
         moment = now_iso()
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=False)
             saved = create_vehicle(conn, carrier_id, _vehicle_payload(form), moment)
             _store_vehicle_scan(conn, request.app.state.db.data_dir, carrier_id, saved["id"], filename, blob, moment)
-            target = _after(conn, form, "vehicle", saved["id"], carrier_id, moment)
+            target = _after(conn, form, "vehicle", saved["id"], carrier_id, moment, request)
     except ApiError as exc:
         return _fail(exc, back, "fields")
     return _redirect(target)
@@ -240,8 +295,19 @@ async def page_vehicle_new_save(request: Request):
 @router.get("/drivers")
 def page_drivers(request: Request):
     query = request.query_params.get("q", "")
+    user = _user(request)
+    if user is None and _proxy_without_user(request):
+        return PlainTextResponse("Нужен вход под своей учётной записью.", status_code=401)
+    if user is not None and _role(user) not in {"admin", "dispatcher"}:
+        return PlainTextResponse("Нет доступа к персональным данным водителей.", status_code=403)
     with request.app.state.db.tx() as conn:
         rows = list_drivers(conn, query)
+        if user is not None and _role(user) == "dispatcher":
+            rows = [
+                row for row in rows
+                if row.get("carrier_id") is not None
+                and can_access_carrier(conn, user, int(row["carrier_id"]), need_pd=True)
+            ]
     ctx = base_ctx(request, "carriers")
     ctx.update({"rows": rows, "q": query, "title": "Водители", "add_href": "/drivers/new", "add_label": "+ Добавить водителя"})
     return templates.TemplateResponse(request, "fleet_list.html", ctx)
@@ -279,12 +345,13 @@ async def page_driver_new_save(request: Request):
         license_name, license_blob = await _maybe_file(form, "license")
         moment = now_iso()
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=True)
             saved = create_driver(conn, carrier_id, _driver_payload(form), moment)
             _store_driver_scans(
                 conn, request.app.state.db.data_dir, carrier_id, saved["id"],
                 passport_name, passport, license_name, license_blob, moment,
             )
-            target = _after(conn, form, "driver", saved["id"], carrier_id, moment)
+            target = _after(conn, form, "driver", saved["id"], carrier_id, moment, request)
     except ApiError as exc:
         return _fail(exc, back, "fields")
     return _redirect(target)
@@ -340,7 +407,7 @@ async def page_client_create(request: Request):
                 raise ApiError(422, "Не удалось записать заказчика.")
             if blob:
                 save_client_file(conn, request.app.state.db.data_dir, party_id, filename, blob, moment)
-            target = _after(conn, form, "client", party_id, None, moment)
+            target = _after(conn, form, "client", party_id, None, moment, request)
     except ApiError as exc:
         return _fail(exc, "/clients/new", "fields")
     return _redirect(target)
@@ -360,6 +427,9 @@ async def page_client_pick(request: Request, key: str):
         package = _one(request.app.state.db, key)
         with request.app.state.db.tx() as conn:
             raw = open_package(conn, str(package["id"]))
+            check_package_acl(request, conn, int(package["id"]))
+            # Заказчик, у которого только чужие заявки, диспетчеру не привязывается (та же проверка, что у /fleet-files).
+            require_client_access(conn, _user(request), int(client_id))
             attach_newcomer(conn, raw, "client", client_id, now_iso())
     except ApiError as exc:
         return _fail(exc, f"/packages/{key}", "haul")
@@ -402,10 +472,31 @@ def _load_carrier_page(request: Request, carrier_id: int):
 
 @router.get("/carriers/{carrier_id}")
 def page_carrier(request: Request, carrier_id: int):
+    denied = _carrier_denied(request, carrier_id, need_pd=False)
+    if denied is not None:
+        return denied
     carrier = _load_carrier_page(request, carrier_id)
     if carrier is None:
         ctx = base_ctx(request, "carriers")
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+    user = _user(request)
+    hide_pd = False
+    if user is not None:
+        with request.app.state.db.tx() as conn:
+            hide_pd = not can_access_carrier(conn, user, carrier_id, need_pd=True)
+    elif request.app.state.settings.auth_mode == "proxy":
+        hide_pd = True
+    if hide_pd:
+        # Оператор и неавторизованный proxy-режим не видят водителей и их сканы (ПДн).
+        carrier["drivers"] = []
+        files = carrier.get("files")
+        if isinstance(files, list):
+            carrier["files"] = [
+                item for item in files
+                if isinstance(item, dict)
+                and item.get("kind") not in {"passport", "license"}
+                and not item.get("driver_id")
+            ]
     add = request.query_params.get("add", "")
     if add not in {"driver", "vehicle"}:
         add = ""
@@ -416,6 +507,9 @@ def page_carrier(request: Request, carrier_id: int):
 
 @router.get("/carriers/{carrier_id}/vehicles/{vehicle_id}")
 def page_vehicle_card(request: Request, carrier_id: int, vehicle_id: int):
+    denied = _carrier_denied(request, carrier_id, need_pd=False)
+    if denied is not None:
+        return denied
     carrier = _load_carrier_page(request, carrier_id)
     vehicle = next((item for item in (carrier or {}).get("vehicles", []) if item["id"] == vehicle_id), None)
     if carrier is None or vehicle is None:
@@ -428,6 +522,9 @@ def page_vehicle_card(request: Request, carrier_id: int, vehicle_id: int):
 
 @router.get("/carriers/{carrier_id}/drivers/{driver_id}")
 def page_driver_card(request: Request, carrier_id: int, driver_id: int):
+    denied = _carrier_denied(request, carrier_id, need_pd=True)
+    if denied is not None:
+        return denied
     carrier = _load_carrier_page(request, carrier_id)
     driver = next((item for item in (carrier or {}).get("drivers", []) if item["id"] == driver_id), None)
     if carrier is None or driver is None:
@@ -449,6 +546,7 @@ async def page_carrier_save(request: Request, carrier_id: int):
         check_csrf(request, form.get("csrf"))
         require_writer(request)
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=False)
             update_carrier(conn, carrier_id, _carrier_payload(form), now_iso())
     except ApiError as exc:
         return _fail(exc, f"/carriers/{carrier_id}", "carrier")
@@ -462,6 +560,7 @@ async def page_carrier_delete(request: Request, carrier_id: int):
         check_csrf(request, form.get("csrf"))
         require_writer(request)
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=True)
             names = delete_carrier(conn, request.app.state.db.data_dir, carrier_id)
         unlink_stored(request.app.state.db.data_dir, names)
     except ApiError as exc:
@@ -480,6 +579,7 @@ async def page_vehicle_create(request: Request, carrier_id: int):
         filename, blob = await _maybe_file(form, "sts")
         moment = now_iso()
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=False)
             saved = create_vehicle(conn, carrier_id, _vehicle_payload(form), moment)
             _store_vehicle_scan(conn, request.app.state.db.data_dir, carrier_id, saved["id"], filename, blob, moment)
     except ApiError as exc:
@@ -495,6 +595,7 @@ async def page_vehicle_save(request: Request, carrier_id: int, vehicle_id: int):
         check_csrf(request, form.get("csrf"))
         require_writer(request)
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=False)
             update_vehicle(conn, carrier_id, vehicle_id, _vehicle_payload(form), now_iso())
     except ApiError as exc:
         return _fail(exc, back, "fields")
@@ -509,6 +610,7 @@ async def page_vehicle_delete(request: Request, carrier_id: int, vehicle_id: int
         check_csrf(request, form.get("csrf"))
         require_writer(request)
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=False)
             names = delete_vehicle(conn, request.app.state.db.data_dir, carrier_id, vehicle_id)
         unlink_stored(request.app.state.db.data_dir, names)
     except ApiError as exc:
@@ -528,6 +630,7 @@ async def page_driver_create(request: Request, carrier_id: int):
         license_name, license_blob = await _maybe_file(form, "license")
         moment = now_iso()
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=True)
             saved = create_driver(conn, carrier_id, _driver_payload(form), moment)
             _store_driver_scans(
                 conn, request.app.state.db.data_dir, carrier_id, saved["id"],
@@ -546,6 +649,7 @@ async def page_driver_save(request: Request, carrier_id: int, driver_id: int):
         check_csrf(request, form.get("csrf"))
         require_writer(request)
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=True)
             update_driver(conn, carrier_id, driver_id, _driver_payload(form), now_iso())
     except ApiError as exc:
         return _fail(exc, back, "fields")
@@ -560,6 +664,7 @@ async def page_driver_delete(request: Request, carrier_id: int, driver_id: int):
         check_csrf(request, form.get("csrf"))
         require_writer(request)
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=True)
             names = delete_driver(conn, request.app.state.db.data_dir, carrier_id, driver_id)
         unlink_stored(request.app.state.db.data_dir, names)
     except ApiError as exc:
@@ -584,6 +689,7 @@ async def page_fleet_upload(request: Request, carrier_id: int):
             back = f"/carriers/{carrier_id}/drivers/{driver_id}"
         blob = await _read_upload(upload)
         with request.app.state.db.tx() as conn:
+            check_carrier_acl(request, conn, carrier_id, need_pd=True)
             save_fleet_file(
                 conn,
                 request.app.state.db.data_dir,
@@ -596,6 +702,9 @@ async def page_fleet_upload(request: Request, carrier_id: int):
                 driver_id=driver_id,
             )
     except ApiError as exc:
+        if exc.status == 403 and exc.message == MSG_PASSPORT_UPLOAD_NO_CONSENT:
+            # Паспорт без личного согласия водителя: файл не сохранён, явный HTTP 403.
+            return PlainTextResponse(exc.message, status_code=403)
         return _fail(exc, back, "scan")
     anchor = "" if "/vehicles/" in back or "/drivers/" in back else "#docs"
     return _redirect(back + "?note=saved" + anchor)
@@ -603,6 +712,9 @@ async def page_fleet_upload(request: Request, carrier_id: int):
 
 @router.get("/carriers/{carrier_id}/kartochka.pdf")
 def page_kartochka(request: Request, carrier_id: int, vehicle_id: int = 0, driver_id: int = 0):
+    denied = _carrier_denied(request, carrier_id, need_pd=True)
+    if denied is not None:
+        return denied
     try:
         with request.app.state.db.tx() as conn:
             detail = carrier_detail(conn, carrier_id)
@@ -625,9 +737,54 @@ def page_kartochka(request: Request, carrier_id: int, vehicle_id: int = 0, drive
 
 @router.get("/fleet-files/{file_id}")
 def page_fleet_file(request: Request, file_id: int):
+    from app.api import require_human_user
+
+    db = request.app.state.db
     try:
-        path, name, media = fleet_file_path(request.app.state.db, file_id)
-    except ApiError:
+        user = require_human_user(request)  # все режимы: off, proxy, basic
+    except ApiError as exc:
+        status = exc.status if exc.status in (401, 403) else 401
+        return PlainTextResponse(exc.message or "Нужен вход.", status_code=status)
+    forbidden = PlainTextResponse("Нет доступа к файлу.", status_code=403)
+    role = _role(user)
+    asked = request.query_params.get("carrier_id")
+    missing = False
+    path = name = media = None
+    # Одна транзакция: чтение строки, ACL и путь строятся из одной и той же строки (без TOCTOU).
+    with db.tx() as conn:
+        row = conn.execute("SELECT * FROM fleet_files WHERE id = ?", (file_id,)).fetchone()
+        if row is None:
+            missing = True
+        else:
+            file_row = dict(row)
+            if file_row.get("owner_kind") == "client":
+                if asked is not None:
+                    return forbidden
+                if not can_access_client(conn, user, int(file_row["owner_id"])):
+                    return forbidden
+            else:
+                owner_carrier = fleet_file_carrier_id(conn, file_row)
+                if asked is not None and (not asked.strip().isdigit() or owner_carrier is None or int(asked) != owner_carrier):
+                    return forbidden
+                if owner_carrier is None:
+                    if role != "admin":
+                        return forbidden
+                else:
+                    try:
+                        require_carrier_access(conn, user, owner_carrier, need_pd=True)
+                    except ApiError:
+                        return forbidden
+                try:
+                    # Паспорт — только при действующем личном согласии владельца; ВУ (license / v-license) —
+                    # закрыт при needs_reconfirm / revoked и без владельца. Не отдаём никому, включая admin.
+                    require_pd_file_readable(conn, file_row)
+                except ApiError as exc:
+                    return PlainTextResponse(exc.message or MSG_PASSPORT_READ_CLOSED, status_code=403)
+            try:
+                path, name, media = fleet_file_from_row(db.data_dir, file_row)
+            except ApiError:
+                missing = True
+    if missing:
         ctx = base_ctx(request, "carriers")
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
     from fastapi.responses import FileResponse
@@ -648,9 +805,27 @@ async def page_assign(request: Request, key: str):
         check_csrf(request, form.get("csrf"))
         require_writer(request)
         package = _one(request.app.state.db, key)
+        carrier_id = _opt(form, "carrier_id")
+        vehicle_id = _opt(form, "vehicle_id")
+        driver_id = _opt(form, "driver_id")
         with request.app.state.db.tx() as conn:
             raw = open_package(conn, str(package["id"]))
-            assign_package(conn, raw, _opt(form, "carrier_id"), _opt(form, "vehicle_id"), _opt(form, "driver_id"), now_iso())
+            # Заявка своя (dispatcher_login) и каждый целевой перевозчик доступен пользователю.
+            check_package_acl(request, conn, int(package["id"]))
+            targets: set[int] = set()
+            if carrier_id:
+                targets.add(carrier_id)
+            if vehicle_id:
+                owner = conn.execute("SELECT carrier_id FROM vehicles WHERE id = ?", (vehicle_id,)).fetchone()
+                if owner is not None:
+                    targets.add(int(owner["carrier_id"]))
+            if driver_id:
+                owner = conn.execute("SELECT carrier_id FROM drivers WHERE id = ?", (driver_id,)).fetchone()
+                if owner is not None:
+                    targets.add(int(owner["carrier_id"]))
+            for target_id in sorted(targets):
+                check_carrier_acl(request, conn, target_id, need_pd=True)
+            assign_package(conn, raw, carrier_id, vehicle_id, driver_id, now_iso())
     except ApiError as exc:
         target = f"/packages/{key}"
         return _fail(exc, target, "haul")
@@ -668,6 +843,10 @@ async def page_assemble(request: Request, key: str):
         package = _one(request.app.state.db, key)
         with request.app.state.db.tx() as conn:
             raw = open_package(conn, str(package["id"]))
+            check_package_acl(request, conn, int(package["id"]))
+            linked = conn.execute("SELECT carrier_id FROM packages WHERE id = ?", (int(package["id"]),)).fetchone()
+            if linked is not None and linked["carrier_id"]:
+                check_carrier_acl(request, conn, int(linked["carrier_id"]), need_pd=True)
             assemble_package(conn, request.app.state.db.data_dir, raw, _user(request), now_iso(), actor_name(request))
     except ApiError as exc:
         code = "gap" if exc.status == 422 else "haul"
@@ -686,6 +865,7 @@ async def page_track(request: Request, key: str):
         package = _one(request.app.state.db, key)
         with request.app.state.db.tx() as conn:
             raw = open_package(conn, str(package["id"]))
+            check_package_acl(request, conn, int(package["id"]))
             set_track(conn, raw, _form_last(form, "recipient"), _form_last(form, "status"), _form_last(form, "channel"), now_iso())
     except ApiError as exc:
         return _fail(exc, f"/packages/{key}", "fields")
@@ -717,10 +897,19 @@ async def page_negotiations_add(request: Request, key: str):
         package = _one(request.app.state.db, key)
         with request.app.state.db.tx() as conn:
             raw = open_package(conn, str(package["id"]))
+            check_package_acl(request, conn, int(package["id"]))
             add_negotiation(conn, raw["id"], _form_last(form, "text"), actor_name(request), now_iso())
     except ApiError as exc:
         return _fail(exc, f"/packages/{key}/negotiations", "empty")
     return _redirect(f"/packages/{package['id']}/negotiations?note=nego")
+
+
+def _owner_for(request: Request) -> str:
+    """Диспетчер, создавший карточку из экрана, становится её владельцем."""
+    user = _user(request)
+    if user and (user.get("role_code") or "").strip().lower() == "dispatcher":
+        return str(user.get("login") or "").strip().lower()
+    return ""
 
 
 def _carrier_payload(form) -> dict:

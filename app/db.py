@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -96,7 +97,9 @@ CREATE TABLE IF NOT EXISTS files (
     stored_name TEXT NOT NULL,
     original_name TEXT NOT NULL,
     size INTEGER NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    carrier_id INTEGER,
+    driver_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS documents (
@@ -231,6 +234,9 @@ CREATE TABLE IF NOT EXISTS party_scans (
     size INTEGER NOT NULL,
     plate TEXT NOT NULL DEFAULT '',
     vehicle TEXT NOT NULL DEFAULT '',
+    -- Водитель (drivers.id) на момент загрузки паспорта / ВУ: по нему проверяется согласие при выдаче.
+    -- NULL у СТС и у старых строк: паспорт и ВУ без привязки не отдаются.
+    driver_id INTEGER,
     created_at TEXT NOT NULL,
     UNIQUE(party_id, kind)
 );
@@ -255,7 +261,7 @@ CREATE TABLE IF NOT EXISTS expeditor (
 );
 
 CREATE TABLE IF NOT EXISTS carriers (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT '',
     inn TEXT NOT NULL DEFAULT '',
@@ -268,14 +274,19 @@ CREATE TABLE IF NOT EXISTS carriers (
     note TEXT NOT NULL DEFAULT '',
     pd_consent INTEGER NOT NULL DEFAULT 0,
     pd_consent_at TEXT NOT NULL DEFAULT '',
+    pd_consent_status TEXT NOT NULL DEFAULT 'none',
+    pd_consent_revoked_at TEXT,
     ati_absent INTEGER NOT NULL DEFAULT 0,
     signer_is_director INTEGER NOT NULL DEFAULT 1,
+    owner_login TEXT NOT NULL DEFAULT '',
+    -- Серверный признак учебной карточки (seed_c1_training). Из API и форм не принимается.
+    is_training INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS vehicles (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     carrier_id INTEGER NOT NULL REFERENCES carriers(id) ON DELETE CASCADE,
     make_model TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL DEFAULT '',
@@ -292,7 +303,7 @@ CREATE TABLE IF NOT EXISTS vehicles (
 );
 
 CREATE TABLE IF NOT EXISTS drivers (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     carrier_id INTEGER NOT NULL REFERENCES carriers(id) ON DELETE CASCADE,
     name TEXT NOT NULL DEFAULT '',
     birth_date TEXT NOT NULL DEFAULT '',
@@ -310,6 +321,8 @@ CREATE TABLE IF NOT EXISTS drivers (
     license_categories TEXT NOT NULL DEFAULT '',
     consent INTEGER NOT NULL DEFAULT 0,
     consent_at TEXT NOT NULL DEFAULT '',
+    consent_status TEXT NOT NULL DEFAULT 'none',
+    consent_revoked_at TEXT,
     user_is_carrier INTEGER NOT NULL DEFAULT 0,
     gps_status TEXT NOT NULL DEFAULT 'off',
     gps_invited_at TEXT NOT NULL DEFAULT '',
@@ -318,7 +331,7 @@ CREATE TABLE IF NOT EXISTS drivers (
 );
 
 CREATE TABLE IF NOT EXISTS fleet_files (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     owner_kind TEXT NOT NULL,
     owner_id INTEGER NOT NULL,
     file_kind TEXT NOT NULL,
@@ -328,6 +341,19 @@ CREATE TABLE IF NOT EXISTS fleet_files (
     size INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- Снимок прежних согласий для обратимой миграции в needs_reconfirm (up/down по batch_id).
+CREATE TABLE IF NOT EXISTS consent_migration_backup (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL, -- 'driver' | 'carrier'
+    entity_id INTEGER NOT NULL,
+    prev_consent INTEGER NOT NULL,
+    prev_consent_status TEXT NOT NULL,
+    prev_consent_at TEXT NOT NULL,
+    migrated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_consent_backup_batch ON consent_migration_backup(batch_id);
 
 CREATE TABLE IF NOT EXISTS negotiations (
     id INTEGER PRIMARY KEY,
@@ -420,6 +446,29 @@ CREATE INDEX IF NOT EXISTS idx_gps_polls_party ON gps_polls(party_id, id);
 """
 
 
+# Таблицы, где id не должен переиспользоваться (иначе осиротевшие чек-листы, файлы
+# и права прилипнут к чужой карточке). В старых базах они созданы без AUTOINCREMENT.
+AUTOINCREMENT_TABLES = ("carriers", "vehicles", "drivers", "fleet_files")
+
+# ADR-E §2.4: дата отзыва согласия nullable. Пустое значение — NULL, а не ''.
+# Базы после круга r1 создали эти колонки как NOT NULL DEFAULT '': их пересобираем (см. _migrate_autoincrement).
+NULLABLE_REVOKED_COLUMNS = {"drivers": "consent_revoked_at", "carriers": "pd_consent_revoked_at"}
+
+
+def _table_ddl(table: str) -> str:
+    """Актуальный CREATE TABLE из SCHEMA (единственный источник правды)."""
+    found = re.search(rf"CREATE TABLE IF NOT EXISTS {table} \(.*?\n\);", SCHEMA, re.S)
+    if found is None:
+        raise RuntimeError(f"В SCHEMA нет таблицы {table}")
+    return found.group(0)
+
+
+def _table_indexes(table: str) -> list[str]:
+    """CREATE INDEX из SCHEMA для таблицы: DROP TABLE уносит индексы вместе с таблицей."""
+    pattern = rf"CREATE (?:UNIQUE )?INDEX IF NOT EXISTS \w+\s+ON {table}\s*\([^;]*\);"
+    return re.findall(pattern, SCHEMA)
+
+
 class Database:
     def __init__(self, settings: Settings) -> None:
         self.path = settings.sqlite_path
@@ -462,26 +511,167 @@ class Database:
             self.conn.execute("ALTER TABLE parties ADD COLUMN gps_status TEXT NOT NULL DEFAULT 'off'")
         if "gps_invited_at" not in party_cols:
             self.conn.execute("ALTER TABLE parties ADD COLUMN gps_invited_at TEXT NOT NULL DEFAULT ''")
+        scan_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(party_scans)")}
+        if "driver_id" not in scan_cols:
+            # Старые сканы остаются с driver_id IS NULL: паспорт и ВУ без привязки к водителю закрыты до перезагрузки.
+            self.conn.execute("ALTER TABLE party_scans ADD COLUMN driver_id INTEGER")
         driver_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(drivers)")}
         if "gps_status" not in driver_cols:
             self.conn.execute("ALTER TABLE drivers ADD COLUMN gps_status TEXT NOT NULL DEFAULT 'off'")
         if "gps_invited_at" not in driver_cols:
             self.conn.execute("ALTER TABLE drivers ADD COLUMN gps_invited_at TEXT NOT NULL DEFAULT ''")
+        # Согласие ПДн по каждому человеку отдельно (N1-3, ADR-E §2.4).
+        if "consent_status" not in driver_cols:
+            self.conn.execute("ALTER TABLE drivers ADD COLUMN consent_status TEXT NOT NULL DEFAULT 'none'")
+        if "consent_revoked_at" not in driver_cols:
+            self.conn.execute("ALTER TABLE drivers ADD COLUMN consent_revoked_at TEXT")
         carrier_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(carriers)")}
         if "pd_consent" not in carrier_cols:
             self.conn.execute("ALTER TABLE carriers ADD COLUMN pd_consent INTEGER NOT NULL DEFAULT 0")
         if "pd_consent_at" not in carrier_cols:
             self.conn.execute("ALTER TABLE carriers ADD COLUMN pd_consent_at TEXT NOT NULL DEFAULT ''")
+        if "pd_consent_status" not in carrier_cols:
+            self.conn.execute("ALTER TABLE carriers ADD COLUMN pd_consent_status TEXT NOT NULL DEFAULT 'none'")
+        if "pd_consent_revoked_at" not in carrier_cols:
+            self.conn.execute("ALTER TABLE carriers ADD COLUMN pd_consent_revoked_at TEXT")
         if "ati_absent" not in carrier_cols:
             self.conn.execute("ALTER TABLE carriers ADD COLUMN ati_absent INTEGER NOT NULL DEFAULT 0")
         if "signer_is_director" not in carrier_cols:
             self.conn.execute("ALTER TABLE carriers ADD COLUMN signer_is_director INTEGER NOT NULL DEFAULT 1")
+        if "owner_login" not in carrier_cols:
+            self.conn.execute("ALTER TABLE carriers ADD COLUMN owner_login TEXT NOT NULL DEFAULT ''")
+        if "is_training" not in carrier_cols:
+            # Неподделываемый признак учебной карточки: ставится только серверным сидом seed_c1_training,
+            # по редактируемому полю note при миграции не выводится.
+            self.conn.execute("ALTER TABLE carriers ADD COLUMN is_training INTEGER NOT NULL DEFAULT 0")
         vehicle_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(vehicles)")}
         if "owner_is_carrier" not in vehicle_cols:
             self.conn.execute("ALTER TABLE vehicles ADD COLUMN owner_is_carrier INTEGER NOT NULL DEFAULT 1")
+        file_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(files)")}
+        if "carrier_id" not in file_cols:
+            # Владелец собранной карточки перевозчика фиксируется на момент сборки.
+            # Старые PDF до миграции остаются с carrier_id IS NULL: до пересборки доступны только admin.
+            self.conn.execute("ALTER TABLE files ADD COLUMN carrier_id INTEGER")
+        if "driver_id" not in file_cols:
+            # Водитель, чьи паспортные реквизиты вошли в собранный PDF карточки. Старые PDF остаются с
+            # driver_id IS NULL (привязка не подтверждена) и не отдаются никому, включая admin, до пересборки.
+            self.conn.execute("ALTER TABLE files ADD COLUMN driver_id INTEGER")
+        # Колонки выше уже добавлены, поэтому пересборка копирует и самую старую схему без потери данных.
+        self._migrate_autoincrement()
+        # Пустая дата отзыва — NULL (колонка уже nullable после пересборки выше).
+        self.conn.execute("UPDATE drivers SET consent_revoked_at = NULL WHERE consent_revoked_at = ''")
+        self.conn.execute("UPDATE carriers SET pd_consent_revoked_at = NULL WHERE pd_consent_revoked_at = ''")
         self.conn.execute(
             "INSERT OR IGNORE INTO expeditor (id, updated_at) VALUES (1, '')"
         )
+        self._drop_orphan_checklist_items()
+
+    def _fk_violations(self) -> set[tuple]:
+        return {tuple(row) for row in self.conn.execute("PRAGMA foreign_key_check").fetchall()}
+
+    def _migrate_autoincrement(self) -> None:
+        """Идемпотентно пересоздаёт carriers/vehicles/drivers/fleet_files с AUTOINCREMENT.
+
+        Порядок из документации SQLite (12-шаговая перестройка): foreign_keys=OFF вне транзакции,
+        BEGIN IMMEDIATE, создать <t>__new, скопировать со всеми id, DROP старой, RENAME новой,
+        индексы, foreign_key_check до COMMIT, foreign_keys=ON. Старую таблицу не переименовываем:
+        в SQLite 3.26+ RENAME переписал бы ссылки REFERENCES в соседних таблицах на <t>__old.
+        """
+        pending = []
+        for table in AUTOINCREMENT_TABLES:
+            row = self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            ).fetchone()
+            if row is None:
+                continue
+            rebuild = "AUTOINCREMENT" not in (row["sql"] or "").upper()
+            revoked = NULLABLE_REVOKED_COLUMNS.get(table)
+            if revoked and not rebuild:
+                for col in self.conn.execute(f"PRAGMA table_info({table})").fetchall():
+                    if col["name"] == revoked and col["notnull"]:
+                        rebuild = True
+            if rebuild:
+                pending.append(table)
+        if not pending:
+            return
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                before = self._fk_violations()
+                for table in pending:
+                    self._rebuild_with_autoincrement(table)
+                created = self._fk_violations() - before
+                if created:
+                    raise sqlite3.IntegrityError(f"Миграция AUTOINCREMENT нарушила внешние ключи: {sorted(created)[:5]}")
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+            self.conn.execute("COMMIT")
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON")
+
+    def _sequence_of(self, table: str) -> int:
+        """Прежний seq из sqlite_sequence (0, если таблицы или строки нет)."""
+        exists = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+        ).fetchone()
+        if exists is None:
+            return 0
+        row = self.conn.execute("SELECT MAX(seq) FROM sqlite_sequence WHERE name = ?", (table,)).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+
+    def _rebuild_with_autoincrement(self, table: str) -> None:
+        fresh = f"{table}__new"
+        self.conn.execute(f"DROP TABLE IF EXISTS {fresh}")
+        ddl = _table_ddl(table).replace(f"CREATE TABLE IF NOT EXISTS {table} (", f"CREATE TABLE {fresh} (", 1)
+        self.conn.execute(ddl)
+        old_cols = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+        # Прежний счётчик AUTOINCREMENT читаем ДО DROP: DROP TABLE стирает его строку в sqlite_sequence,
+        # а id удалённых записей не должны выдаваться снова (max(id) их уже не помнит).
+        prev_seq = self._sequence_of(table)
+        targets: list[str] = []
+        sources: list[str] = []
+        for col in self.conn.execute(f"PRAGMA table_info({fresh})").fetchall():
+            name = col["name"]
+            if name in old_cols:
+                targets.append(f'"{name}"')
+                if name == NULLABLE_REVOKED_COLUMNS.get(table):
+                    # Пустая строка прежней схемы превращается в NULL.
+                    sources.append(f'NULLIF("{name}", \'\')')
+                else:
+                    sources.append(f'"{name}"')
+            elif col["notnull"] and col["dflt_value"] is None and not col["pk"]:
+                # NOT NULL без DEFAULT в старой схеме отсутствует: заполняем нейтральным значением.
+                targets.append(f'"{name}"')
+                sources.append("0" if str(col["type"]).upper() == "INTEGER" else "''")
+        self.conn.execute(
+            f"INSERT INTO {fresh} ({', '.join(targets)}) SELECT {', '.join(sources)} FROM {table}"
+        )
+        self.conn.execute(f"DROP TABLE {table}")
+        self.conn.execute(f"ALTER TABLE {fresh} RENAME TO {table}")
+        top = self.conn.execute(f"SELECT MAX(id) FROM {table}").fetchone()[0]
+        # У sqlite_sequence нет UNIQUE по name: INSERT OR REPLACE задвоил бы строку, поэтому DELETE + INSERT.
+        self.conn.execute("DELETE FROM sqlite_sequence WHERE name = ?", (table,))
+        self.conn.execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", (table, max(prev_seq, int(top or 0)))
+        )
+        for statement in _table_indexes(table):
+            self.conn.execute(statement)
+
+    def _drop_orphan_checklist_items(self) -> None:
+        """Пункты чек-листа без владельца.
+
+        В базах, созданных до AUTOINCREMENT, SQLite может выдать новому перевозчику,
+        ТС или водителю id удалённого. Осиротевшая строка тогда прилипла бы к чужой
+        карточке со старой зелёной галочкой. Чистим при каждом старте; новые таблицы
+        создаются с AUTOINCREMENT, а delete_* чистят пункты в своей транзакции.
+        """
+        for owner_type, table in (("carrier", "carriers"), ("vehicle", "vehicles"), ("driver", "drivers")):
+            self.conn.execute(
+                f"DELETE FROM checklist_items WHERE owner_type = ? AND owner_id NOT IN (SELECT id FROM {table})",
+                (owner_type,),
+            )
 
     def q(self, sql: str, args: tuple = ()) -> list[dict]:
         with self.lock:

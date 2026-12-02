@@ -13,6 +13,16 @@ def _flag(name: str, default: str = "0") -> bool:
     return os.environ.get(name, default).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _strict_flag(name: str) -> bool:
+    """Флаг /s/driver/*: только точное значение "1".
+
+    "true", "yes", "on", "2", "", " 1 " и любые другие строки — это выключено:
+    контракт с ручными статусами и ПДн нельзя включить опечаткой в окружении.
+    Значение не нормализуется: даже пробелы по краям делают флаг выключенным.
+    """
+    return os.getenv(name) == "1"
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path
@@ -30,6 +40,10 @@ class Settings:
     messenger_tg_token: str
     messenger_wa_token: str
     messenger_max_token: str
+    # Контракт /s/driver/* (driver-api-v1). По умолчанию выключен: заглушки W2 отвечают 503.
+    driver_api_v1_enabled: bool = False
+    # Живые max_user_id (< 900000000000) запрещены, пока флаг не включён явно.
+    driver_api_live_users_enabled: bool = False
 
     def __repr__(self) -> str:
         return (
@@ -75,4 +89,6 @@ class Settings:
             messenger_tg_token=os.environ.get("MESSENGER_TG_TOKEN", ""),
             messenger_wa_token=os.environ.get("MESSENGER_WA_TOKEN", ""),
             messenger_max_token=os.environ.get("MESSENGER_MAX_TOKEN", ""),
+            driver_api_v1_enabled=_strict_flag("DRIVER_API_V1_ENABLED"),
+            driver_api_live_users_enabled=_strict_flag("DRIVER_API_LIVE_USERS_ENABLED"),
         )

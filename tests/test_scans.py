@@ -2,12 +2,72 @@ import base64
 
 from fastapi.testclient import TestClient
 
+from app.carriers import create_carrier, create_driver
 from tests.conftest import SECRET
 from tests.test_crm import _post
 
 PDF = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
 PNG = b"\x89PNG\r\n\x1a\n" + b"png"
 JPEG = b"\xff\xd8\xff" + b"\x00jpg"
+
+MOMENT = "2026-12-02T12:00:00"
+
+
+def _link_consented_driver(client, package_id: int, party_id: int) -> int:
+    """Связать карточку-сторону (party) с водителем учебного перевозчика с действующим согласием.
+
+    passport в party_scans теперь принимается только при связанном `drivers` с активным личным
+    согласием (N1-3). Связь — через packages.driver_id + packages.driver_party_id; учебный
+    перевозчик (ИНН 000000…) проходит гейт бланка согласия без PD_CONSENT_BLANK_APPROVED.
+    """
+    with client.app.state.db.tx() as conn:
+        carrier = create_carrier(
+            conn,
+            {
+                "name": "ИП Учебный Скан",
+                "kind": "ip",
+                "inn": "000000000901",
+                "ogrn": "000000000000901",
+                "phone": "+7 900 000-00-00",
+                "email": "",
+            },
+            MOMENT,
+        )
+        driver = create_driver(
+            conn,
+            carrier["id"],
+            {
+                "name": "Тестов Учебный Скан",
+                "birth_date": "1990-01-01",
+                "phone": "+7 900 000-21-01",
+                "passport_series": "00 00",
+                "passport_number": "000000",
+                "passport_issued_by": "УЧЕБНЫЙ ОВД",
+                "passport_issued_at": "2010-01-01",
+                "passport_dept_code": "000-000",
+                "license_series": "00 00",
+                "license_number": "000000",
+                "license_issued_at": "2020-01-01",
+                "license_issued_by": "УЧЕБНОЕ ГИБДД",
+                "license_valid_until": "2030-01-01",
+                "license_categories": "B, C",
+                "consent": "1",
+                "user_is_carrier": "0",
+            },
+            MOMENT,
+        )
+    assigned = client.post(
+        f"/s/packages/{package_id}/assign",
+        headers={"X-Inbound-Secret": SECRET},
+        json={"carrier_id": carrier["id"], "driver_id": driver["id"]},
+    )
+    assert assigned.status_code == 200, assigned.text
+    package = client.app.state.db.one(
+        "SELECT driver_id, driver_party_id FROM packages WHERE id = ?", (package_id,)
+    )
+    assert package["driver_id"] == driver["id"]
+    assert package["driver_party_id"] == party_id
+    return int(driver["id"])
 
 
 def _driver(client, plate="А000АА 77", vehicle="тент"):
@@ -98,8 +158,14 @@ def test_missing_badges_and_manual_upload(client):
     assert "нет паспорта" in deal_after.text
 
 
-def test_three_scans_org_card_and_replace(client):
+def test_three_scans_org_card_and_replace(client, monkeypatch):
+    # Транспорт сканов проверяется при утверждённом бланке согласия ПДн: связанный водитель
+    # (drivers, consent=1, consent_status='confirmed') уже привязан к заявке ниже.
+    # Отказ без утверждённого бланка проверяется в test_checklist_n1_3_consent.py.
+    monkeypatch.setenv("PD_CONSENT_BLANK_APPROVED", "1")
     body, driver, token, _page = _driver(client, plate="О777ОО 77", vehicle="реф")
+    # Паспорт принимается только при связанном водителе с действующим согласием (N1-3).
+    _link_consented_driver(client, body["id"], driver["id"])
     _upload(client, driver["id"], token, "sts", "sts.pdf", PDF, "application/pdf")
     _upload(client, driver["id"], token, "license", "license.jpg", JPEG, "image/jpeg")
     _upload(client, driver["id"], token, "passport", "passport.png", PNG, "image/png")
@@ -226,6 +292,8 @@ def test_api_auth_is_ui_or_inbound_secret(tmp_path, monkeypatch):
     monkeypatch.setenv("UI_USER", "andrey")
     monkeypatch.setenv("UI_PASSWORD", "test-pass")
     monkeypatch.setenv("NOTIFY_TG", "0")
+    # Связанный водитель ниже имеет действующее согласие; бланк утверждён для боевого скана.
+    monkeypatch.setenv("PD_CONSENT_BLANK_APPROVED", "1")
     from app.main import create_app
 
     local = TestClient(create_app())
@@ -241,6 +309,8 @@ def test_api_auth_is_ui_or_inbound_secret(tmp_path, monkeypatch):
         headers={"X-Inbound-Secret": SECRET},
     ).json()
     driver = local.app.state.db.one("SELECT id FROM parties WHERE kind = 'driver'")
+    # Паспорт через party_scans требует связанного водителя с действующим согласием (N1-3).
+    _link_consented_driver(local, created["id"], driver["id"])
     opened = local.get(f"/parties/{driver['id']}", auth=("andrey", "test-pass"))
     assert opened.status_code == 200
     token = local.cookies["delo_csrf"]
