@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.logic import ApiError, apply_patch, create_inbound, detail, list_packages
 
@@ -720,3 +721,258 @@ def human_checklist_file(request: Request, carrier_id: int, file_id: int):
         content_disposition_type="attachment",
         headers={"Cache-Control": "private, no-store"},
     )
+
+
+# --- /s/driver/* — контракт driver-api-v1 (N2-2, W2) -------------------------
+# Заглушки за фиче-флагами. Реальная запись в карточки — W3 (N3-2).
+# Порядок проверок: X-Inbound-Secret → DRIVER_API_V1_ENABLED → JSON/поля →
+# live gate → бизнес-гейты (BLOCKER 1 → apply_to_driver → Idempotency-Key).
+# Ручные статусы C1 сервису недоступны всегда.
+
+_DRIVER_CONTRACT = "driver-api-v1"
+_DRIVER_KEY_MIN = 8
+_DRIVER_KEY_MAX = 128
+_LIVE_USER_THRESHOLD = 900000000000
+_DRIVER_MANUAL_STATUSES = {"green", "rejected"}
+# Строго ASCII-цифры: \d пропускает Unicode-цифры (٣, ١), поэтому только [0-9].
+_DRIVER_USER_ID_RE = re.compile(r"[1-9][0-9]{0,18}", re.ASCII)
+_DRIVER_USER_ID_MAX = 9999999999999999999
+
+
+def _driver_error(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": code, "message": message}, status_code=status)
+
+
+def _driver_unauthorized() -> JSONResponse:
+    return _driver_error(401, "unauthorized", "Требуется действующий сервисный секрет.")
+
+
+def _require_driver_secret(request: Request) -> JSONResponse | None:
+    """Строгий сервисный секрет только для /s/driver/*.
+
+    Пустой или короткий INBOUND_SECRET на сервере — тоже 401, а не 503:
+    состояние конфигурации и имя флага не раскрываются до аутентификации.
+    Старые /s/* сохраняют прежнее поведение (503 «Шлюз не настроен»).
+    """
+    settings = request.app.state.settings
+    secret = settings.inbound_secret.encode("utf-8")
+    header = request.headers.get("x-inbound-secret", "")
+    if len(secret) < MIN_SECRET or not header:
+        return _driver_unauthorized()
+    if not hmac.compare_digest(header.encode("utf-8"), secret):
+        return _driver_unauthorized()
+    return None
+
+
+def _driver_disabled(request: Request) -> JSONResponse | None:
+    if request.app.state.settings.driver_api_v1_enabled:
+        return None
+    return _driver_error(
+        503,
+        "driver_api_disabled",
+        "Контракт /s/driver/* выключен (DRIVER_API_V1_ENABLED=0).",
+    )
+
+
+def _driver_user_id_from_query(raw: str | None) -> int | None:
+    """max_user_id из query: строго 1–19 ASCII-цифр, без знака и пробелов."""
+    if not isinstance(raw, str):
+        return None
+    if _DRIVER_USER_ID_RE.fullmatch(raw) is None:
+        return None
+    return int(raw)
+
+
+def _driver_user_id_from_body(value) -> int | None:
+    """max_user_id из JSON: строго int (не bool/str/float), > 0, до 19 цифр."""
+    if type(value) is not int:
+        return None
+    if value <= 0 or value > _DRIVER_USER_ID_MAX:
+        return None
+    return value
+
+
+async def _driver_json(request: Request) -> dict | JSONResponse:
+    """Тело POST /s/driver/*: только JSON-объект, иначе 422 invalid_json."""
+    raw = await request.body()
+    if len(raw) > MAX_BODY:
+        return _driver_error(413, "payload_too_large", "Тело запроса больше 12 МБ.")
+    if not raw:
+        return _driver_error(422, "invalid_json", "Тело запроса пустое: нужен JSON-объект.")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    # ValueError покрывает и json.JSONDecodeError, и лимит int (число > 4300 цифр);
+    # такой запрос — невалидный JSON, а не 500.
+    except (ValueError, UnicodeDecodeError):
+        return _driver_error(422, "invalid_json", "Тело запроса — битый JSON или число вне допустимого диапазона.")
+    if not isinstance(payload, dict):
+        return _driver_error(422, "invalid_json", "Тело запроса должно быть JSON-объектом.")
+    return payload
+
+
+def _driver_live_blocked(request: Request, user_id: int) -> JSONResponse | None:
+    """Живой пользователь MAX (< 900000000000) при выключенном флаге — 403."""
+    if user_id >= _LIVE_USER_THRESHOLD or request.app.state.settings.driver_api_live_users_enabled:
+        return None
+    return _driver_error(
+        403,
+        "live_user_blocked",
+        "Живые max_user_id (< 900000000000) запрещены (DRIVER_API_LIVE_USERS_ENABLED=0).",
+    )
+
+
+def _driver_idempotency_error(request: Request) -> JSONResponse | None:
+    """Idempotency-Key: 8–128 печатных ASCII без пробелов."""
+    key = request.headers.get("idempotency-key", "")
+    if _DRIVER_KEY_MIN <= len(key) <= _DRIVER_KEY_MAX and all(33 <= ord(ch) <= 126 for ch in key):
+        return None
+    return _driver_error(
+        422,
+        "invalid_idempotency_key",
+        "Нужен заголовок Idempotency-Key: 8–128 печатных ASCII-символов.",
+    )
+
+
+def _driver_manual_status_error(payload: dict) -> JSONResponse | None:
+    """BLOCKER 1: сервис никогда не ставит green/rejected/«кода ATI нет»."""
+    if isinstance(payload.get("status"), str) and payload["status"] in _DRIVER_MANUAL_STATUSES:
+        return _driver_error(
+            403,
+            "manual_status_forbidden",
+            "Статусы green/rejected ставит только человек в /api/*, не сервис.",
+        )
+    if "ati_absent" in payload:
+        return _driver_error(
+            403,
+            "ati_absent_forbidden",
+            "Отметку «кода ATI нет» ставит только человек в /api/*, не сервис.",
+        )
+    return None
+
+
+def _driver_apply_to_driver_error(payload: dict) -> JSONResponse | None:
+    """Тиражирование согласия/допуска с одного субъекта ПДн на другого запрещено."""
+    if "apply_to_driver" in payload:
+        return _driver_error(
+            422,
+            "apply_to_driver_forbidden",
+            "apply_to_driver запрещён на всех POST /s/driver/*: согласие даёт только сам субъект ПДн.",
+        )
+    return None
+
+
+def _driver_stub() -> JSONResponse:
+    return JSONResponse(
+        {
+            "ok": False,
+            "error": "not_implemented_w3",
+            "message": "Контракт /s/driver/* будет реализован в Волне W3 (N3-2).",
+            "contract": _DRIVER_CONTRACT,
+            "stub": True,
+        },
+        status_code=501,
+    )
+
+
+@router.get("/s/driver/health")
+def driver_health(request: Request):
+    unauthorized = _require_driver_secret(request)
+    if unauthorized is not None:
+        return unauthorized
+    disabled = _driver_disabled(request)
+    if disabled is not None:
+        return disabled
+    from app.checklist import pd_consent_blank_approved
+
+    settings = request.app.state.settings
+    return {
+        "ok": True,
+        "contract": _DRIVER_CONTRACT,
+        "enabled": True,
+        "live_users_enabled": settings.driver_api_live_users_enabled,
+        "pd_consent_blank_approved": pd_consent_blank_approved(),
+        "stub": True,
+    }
+
+
+@router.get("/s/driver/status")
+def driver_status(request: Request, max_user_id: str | None = None):
+    unauthorized = _require_driver_secret(request)
+    if unauthorized is not None:
+        return unauthorized
+    disabled = _driver_disabled(request)
+    if disabled is not None:
+        return disabled
+    user_id = _driver_user_id_from_query(max_user_id)
+    if user_id is None:
+        return _driver_error(
+            422,
+            "invalid_max_user_id",
+            "max_user_id — целое число из 1–19 десятичных цифр, больше нуля.",
+        )
+    blocked = _driver_live_blocked(request, user_id)
+    if blocked is not None:
+        return blocked
+    return _driver_stub()
+
+
+async def _driver_post_check(request: Request) -> tuple[dict, JSONResponse | None]:
+    """Единый порядок проверок POST /s/driver/*.
+
+    Секрет → флаг → JSON → max_user_id → live gate → BLOCKER 1 → apply_to_driver
+    → Idempotency-Key. Любая ошибка — JSONResponse из _driver_error.
+    """
+    unauthorized = _require_driver_secret(request)
+    if unauthorized is not None:
+        return {}, unauthorized
+    disabled = _driver_disabled(request)
+    if disabled is not None:
+        return {}, disabled
+    payload = await _driver_json(request)
+    if isinstance(payload, JSONResponse):
+        return {}, payload
+    user_id = _driver_user_id_from_body(payload.get("max_user_id"))
+    if user_id is None:
+        return {}, _driver_error(
+            422,
+            "invalid_max_user_id",
+            "max_user_id — целое число больше нуля (str/bool/float и мусор не принимаются).",
+        )
+    blocked = _driver_live_blocked(request, user_id)
+    if blocked is not None:
+        return {}, blocked
+    denied = _driver_manual_status_error(payload)
+    if denied is not None:
+        return {}, denied
+    forbidden = _driver_apply_to_driver_error(payload)
+    if forbidden is not None:
+        return {}, forbidden
+    key_error = _driver_idempotency_error(request)
+    if key_error is not None:
+        return {}, key_error
+    return payload, None
+
+
+@router.post("/s/driver/bind")
+async def driver_bind(request: Request):
+    _payload, error = await _driver_post_check(request)
+    if error is not None:
+        return error
+    return _driver_stub()
+
+
+@router.post("/s/driver/consent")
+async def driver_consent(request: Request):
+    _payload, error = await _driver_post_check(request)
+    if error is not None:
+        return error
+    # Согласие только личное. Растиражировать его с перевозчика запрещено (ADR-E §2.4).
+    return _driver_stub()
+
+
+@router.post("/s/driver/documents")
+async def driver_documents(request: Request):
+    _payload, error = await _driver_post_check(request)
+    if error is not None:
+        return error
+    return _driver_stub()
