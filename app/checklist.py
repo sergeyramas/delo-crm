@@ -40,6 +40,10 @@ MSG_LICENSE_READ_CLOSED = "Доступ к ВУ закрыт до повторн
 MSG_PASSPORT_BLANK_NOT_APPROVED = (
     "Сбор реальных паспортов заблокирован до утверждения бланка согласия ПДн (PD_CONSENT_BLANK_APPROVED=1)."
 )
+MSG_MERGED_DUPLICATE_CLOSED = (
+    "При «сам за рулём» пункты V-PASSPORT и V-PHONE закрыты: "
+    "используются пункты перевозчика (C-IP-ID / C-NP-ID и C-CONTACT)."
+)
 MSG_KARTOCHKA_NO_CONSENT = (
     "Нельзя собрать карточку с паспортными данными без действующего согласия водителя на ПДн."
 )
@@ -415,12 +419,18 @@ def _drop_empty(conn, owner_type: str, owner_id: int, keep: set[str]) -> None:
     for row in rows:
         if row["code"] in keep:
             continue
-        if row["status"] == "empty":
+        # Дубли водителя (V-PASSPORT/V-PHONE при self_driven) не удаляем даже пустыми:
+        # id и история сохраняются, старый item_id даёт 409 (не 404), при возврате id тот же.
+        is_merged_driver = owner_type == "driver" and row["code"] in MERGED_DRIVER_CODES
+        if row["status"] == "empty" and not is_merged_driver:
             conn.execute("DELETE FROM checklist_items WHERE id = ?", (row["id"],))
         else:
+            # Заполненный пункт не удаляем: история (status, received_at, reviewed_*, source,
+            # file_id, note) остаётся нетронутой, меняется только required. Вернётся в YES
+            # через _insert_item, когда пункт снова попадёт в желаемые.
             conn.execute(
-                "UPDATE checklist_items SET required = ?, updated_at = updated_at WHERE id = ?",
-                (REQUIRED_NO, row["id"]),
+                "UPDATE checklist_items SET required = ? WHERE id = ? AND required != ?",
+                (REQUIRED_NO, row["id"], REQUIRED_NO),
             )
 
 
@@ -470,6 +480,18 @@ def _item_row(conn, item_id: int) -> dict:
     if row is None:
         raise ApiError(404, "Пункт чек-листа не найден.")
     return row
+
+
+def _assert_not_merged_duplicate(conn, item: dict) -> None:
+    """409 при записи в V-PASSPORT / V-PHONE водителя «сам за рулём» (user_is_carrier = 1).
+
+    Строки с историей остаются в БД, но для записи закрыты: работают пункты перевозчика.
+    """
+    if item.get("owner_type") != "driver" or item.get("code") not in MERGED_DRIVER_CODES:
+        return
+    driver = _row(conn, "SELECT user_is_carrier FROM drivers WHERE id = ?", (item["owner_id"],))
+    if driver is not None and driver.get("user_is_carrier"):
+        raise ApiError(409, MSG_MERGED_DUPLICATE_CLOSED)
 
 
 def find_item(conn, owner_type: str, owner_id: int, code: str) -> dict:
@@ -907,9 +929,10 @@ def _write_status(
 ) -> dict:
     if status not in STATUSES:
         raise ApiError(422, "Неизвестный статус пункта.")
+    if status in HUMAN_STATUSES and (not allow_green or not is_human_actor(actor)):
+        raise ApiError(403, "Зелёную галочку и отклонение ставит только человек.")
+    _assert_not_merged_duplicate(conn, item)
     if status in HUMAN_STATUSES:
-        if not allow_green or not is_human_actor(actor):
-            raise ApiError(403, "Зелёную галочку и отклонение ставит только человек.")
         if status == "rejected" and not clean(note, 300):
             raise ApiError(422, "Для отклонения нужна короткая причина.")
         reviewed_by = clean(actor.get("id"), 80) if actor else ""
@@ -953,6 +976,7 @@ def apply_system_status(conn, item_id: int, status: str, moment: str | None = No
     if status not in SYSTEM_STATUSES:
         raise ApiError(403, "Скрипт не ставит зелёную галочку и не отклоняет пункт.")
     item = _item_row(conn, item_id)
+    _assert_not_merged_duplicate(conn, item)
     if file_id is None and item["status"] in HUMAN_STATUSES:
         # Ручную проверку может снять только новый файл (upload_item_file), не простой PATCH.
         raise ApiError(409, "Нельзя сбросить ручную проверку без загрузки нового файла.")
@@ -970,7 +994,12 @@ def apply_system_status(conn, item_id: int, status: str, moment: str | None = No
 
 
 def apply_human_status(conn, item_id: int, status: str, actor: dict | None, moment: str | None = None, note: str = "", source: str = "") -> dict:
+    if status not in STATUSES:
+        raise ApiError(422, "Неизвестный статус пункта.")
+    if status in HUMAN_STATUSES and not is_human_actor(actor):
+        raise ApiError(403, "Зелёную галочку и отклонение ставит только человек.")
     item = _item_row(conn, item_id)
+    _assert_not_merged_duplicate(conn, item)
     if status in HUMAN_STATUSES and item["code"] in PASSPORT_CODES and status == "green":
         carrier = _load_carrier(conn, _carrier_id_for_item(conn, item))
         if not has_pd_consent(conn, carrier, item):
@@ -1066,7 +1095,11 @@ def card_view(
     if vehicle_id:
         items.extend(_items_for(conn, "vehicle", vehicle_id))
     if driver_id:
-        items.extend(_items_for(conn, "driver", driver_id))
+        driver_items = _items_for(conn, "driver", driver_id)
+        if self_driven:
+            # Дубли V-PASSPORT / V-PHONE скрыты из items и counter; строки в БД не трогаем (required='no').
+            driver_items = [item for item in driver_items if item["code"] not in MERGED_DRIVER_CODES]
+        items.extend(driver_items)
     return {
         "carrier_id": carrier_id,
         "vehicle_id": vehicle_id,
@@ -1105,6 +1138,8 @@ def resolve_item_owner(conn, carrier_id: int, code: str, vehicle_id: int | None,
             raise ApiError(422, "Для пункта водителя нужен водитель.")
         _own_driver(conn, carrier_id, driver_id)
         owner_id = driver_id
+        # До sync/find_item: для self_driven дубль всегда 409, а не 404.
+        _assert_not_merged_duplicate(conn, {"owner_type": "driver", "owner_id": owner_id, "code": code})
     sync_carrier_items(conn, carrier_id)
     return find_item(conn, owner_type, owner_id, code)
 
@@ -1174,6 +1209,7 @@ def patch_item(
     actor = actor_from_user(request_user)
     if not is_human_actor(actor):
         raise ApiError(403, "Зелёную галочку и отклонение ставит только человек.")
+    _assert_not_merged_duplicate(conn, item)
     updated = apply_human_status(conn, item_id, status, actor, moment=moment, note=payload.get("note") or "")
     return _item_view(conn, carrier_id, item, updated, payload, moment)
 
@@ -1207,6 +1243,7 @@ def service_patch_item(conn, carrier_id: int, item_id: int, payload: dict, momen
     item = _item_row(conn, item_id)
     if _carrier_id_for_item(conn, item) != carrier_id:
         raise ApiError(403, "Пункт чек-листа принадлежит другому перевозчику.")
+    _assert_not_merged_duplicate(conn, item)
     updated = apply_system_status(
         conn,
         item_id,
