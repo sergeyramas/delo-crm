@@ -266,6 +266,10 @@ CREATE TABLE IF NOT EXISTS carriers (
     tg_contact TEXT NOT NULL DEFAULT '',
     wa_contact TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
+    pd_consent INTEGER NOT NULL DEFAULT 0,
+    pd_consent_at TEXT NOT NULL DEFAULT '',
+    ati_absent INTEGER NOT NULL DEFAULT 0,
+    signer_is_director INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -282,6 +286,7 @@ CREATE TABLE IF NOT EXISTS vehicles (
     vin TEXT NOT NULL DEFAULT '',
     sts_series TEXT NOT NULL DEFAULT '',
     sts_number TEXT NOT NULL DEFAULT '',
+    owner_is_carrier INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -342,6 +347,25 @@ CREATE TABLE IF NOT EXISTS package_doc_tracks (
     updated_at TEXT NOT NULL,
     UNIQUE(package_id, recipient)
 );
+
+CREATE TABLE IF NOT EXISTS checklist_items (
+    id INTEGER PRIMARY KEY,
+    owner_type TEXT NOT NULL,
+    owner_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    required TEXT NOT NULL DEFAULT 'yes',
+    status TEXT NOT NULL DEFAULT 'empty',
+    received_at TEXT NOT NULL DEFAULT '',
+    reviewed_at TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    file_id INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(owner_type, owner_id, code)
+);
+CREATE INDEX IF NOT EXISTS idx_checklist_owner ON checklist_items(owner_type, owner_id);
 
 CREATE INDEX IF NOT EXISTS idx_vehicles_carrier ON vehicles(carrier_id);
 CREATE INDEX IF NOT EXISTS idx_drivers_carrier ON drivers(carrier_id);
@@ -443,6 +467,18 @@ class Database:
             self.conn.execute("ALTER TABLE drivers ADD COLUMN gps_status TEXT NOT NULL DEFAULT 'off'")
         if "gps_invited_at" not in driver_cols:
             self.conn.execute("ALTER TABLE drivers ADD COLUMN gps_invited_at TEXT NOT NULL DEFAULT ''")
+        carrier_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(carriers)")}
+        if "pd_consent" not in carrier_cols:
+            self.conn.execute("ALTER TABLE carriers ADD COLUMN pd_consent INTEGER NOT NULL DEFAULT 0")
+        if "pd_consent_at" not in carrier_cols:
+            self.conn.execute("ALTER TABLE carriers ADD COLUMN pd_consent_at TEXT NOT NULL DEFAULT ''")
+        if "ati_absent" not in carrier_cols:
+            self.conn.execute("ALTER TABLE carriers ADD COLUMN ati_absent INTEGER NOT NULL DEFAULT 0")
+        if "signer_is_director" not in carrier_cols:
+            self.conn.execute("ALTER TABLE carriers ADD COLUMN signer_is_director INTEGER NOT NULL DEFAULT 1")
+        vehicle_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(vehicles)")}
+        if "owner_is_carrier" not in vehicle_cols:
+            self.conn.execute("ALTER TABLE vehicles ADD COLUMN owner_is_carrier INTEGER NOT NULL DEFAULT 1")
         self.conn.execute(
             "INSERT OR IGNORE INTO expeditor (id, updated_at) VALUES (1, '')"
         )

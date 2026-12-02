@@ -500,3 +500,79 @@ async def negotiations_add(request: Request, key: str):
         package = open_package(conn, key)
         item = add_negotiation(conn, package["id"], payload.get("text") or "", payload.get("author") or "", now_iso())
     return item
+
+@router.post("/s/checklists/c1-training")
+async def checklist_c1_training(request: Request):
+    from app.checklist import seed_c1_training
+    from app.domain import now_iso
+
+    payload = await _json(request)
+    with request.app.state.db.tx() as conn:
+        ids = seed_c1_training(conn, now_iso())
+    return {"ok": True, "ids": ids}
+
+
+@router.get("/s/carriers/{carrier_id}/checklist")
+def checklist_get(request: Request, carrier_id: int, vehicle_id: int | None = None, driver_id: int | None = None):
+    from app.checklist import card_view
+
+    require_secret(request)
+    with request.app.state.db.tx() as conn:
+        return card_view(conn, carrier_id, vehicle_id=vehicle_id, driver_id=driver_id)
+
+
+@router.post("/s/carriers/{carrier_id}/checklist/consent")
+async def checklist_consent(request: Request, carrier_id: int):
+    from app.checklist import set_pd_consent
+    from app.domain import now_iso
+
+    payload = await _json(request)
+    with request.app.state.db.tx() as conn:
+        return set_pd_consent(conn, carrier_id, payload, now_iso())
+
+
+@router.post("/s/carriers/{carrier_id}/checklist/items/{code}/file")
+async def checklist_upload(request: Request, carrier_id: int, code: str, vehicle_id: int | None = None, driver_id: int | None = None):
+    from app.checklist import upload_item_file
+    from app.domain import now_iso
+    from app.scans import MAX_SCAN
+
+    require_secret(request)
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not getattr(upload, "filename", ""):
+        raise ApiError(422, "Пустой файл.")
+    blob = await upload.read()
+    if len(blob) > MAX_SCAN:
+        raise ApiError(413, "Файл больше 12 МБ.")
+    vehicle = form.get("vehicle_id") or vehicle_id
+    driver = form.get("driver_id") or driver_id
+    with request.app.state.db.tx() as conn:
+        return upload_item_file(
+            conn,
+            request.app.state.db.data_dir,
+            carrier_id,
+            code,
+            getattr(upload, "filename", "") or "",
+            blob,
+            vehicle_id=int(vehicle) if vehicle else None,
+            driver_id=int(driver) if driver else None,
+            moment=now_iso(),
+        )
+
+
+@router.patch("/s/carriers/{carrier_id}/checklist/items/{item_id}")
+async def checklist_patch(request: Request, carrier_id: int, item_id: int):
+    from app.checklist import patch_item
+    from app.domain import now_iso
+
+    payload = await _json(request)
+    with request.app.state.db.tx() as conn:
+        return patch_item(
+            conn,
+            carrier_id,
+            item_id,
+            payload,
+            request_user=getattr(request.state, "user", None),
+            moment=now_iso(),
+        )
