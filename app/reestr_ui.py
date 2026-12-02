@@ -24,6 +24,13 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from app.domain import LIST_PAGE_SIZE, money
 from app.logic import ApiError, canonical_number
+from app.reestr_view import (
+    QUERY_MAX,
+    SORT_COLUMNS,
+    case_query_matches,
+    check_sort,
+    sort_rows,
+)
 from app.ui import (
     ERRS,
     _form_last,
@@ -65,6 +72,31 @@ REESTR_STAGES: list[dict[str, str]] = [
     {"code": "otkaz", "label": "Отказ"},
 ]
 STAGE_LABEL = {item["code"]: item["label"] for item in REESTR_STAGES}
+
+SORT_LABELS = {
+    "number": "№ дела",
+    "f01": "№ заявки заказчика",
+    "f02": "Дата заявки",
+    "f03": "Заказчик",
+    "f04": "ИНН заказчика",
+    "f05": "Юр. адрес заказчика",
+    "f06": "Маршрут",
+    "f07": "Водитель",
+    "f08": "Авто",
+    "f09": "Сумма",
+    "f10": "Оплата",
+    "f11": "Почтовый адрес",
+    "f12": "id",
+    "f13": "Перевозчик",
+    "f14": "ИНН перевозчика",
+    "f15": "Наша заявка",
+    "f15d": "Дата нашей заявки",
+    "f16": "Просьбы заказчика",
+    "f17": "ТН отправлены",
+    "stage": "Стадия",
+    "updated": "Обновлено",
+}
+SORT_OPTIONS: list[tuple[str, str]] = [(code, SORT_LABELS[code]) for code in SORT_COLUMNS]
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "close_hour": "19:00",
@@ -497,6 +529,7 @@ class _StubStore:
             driver = (filters.get("driver") or "").strip().lower()
             tn = filters.get("tn") or ""
             page = int(filters.get("page") or 1)
+            case_q = filters.get("q") or ""
 
             matched = []
             for row in self.rows:
@@ -508,6 +541,8 @@ class _StubStore:
                 if date_to and (not dt_val or dt_val > date_to):
                     continue
                 if stage and row.get("reestr_stage") != stage:
+                    continue
+                if not case_query_matches(row.get("number") or "", case_q):
                     continue
                 if customer and customer not in (row.get("f03_customer") or "").lower():
                     continue
@@ -523,6 +558,7 @@ class _StubStore:
 
             matched.sort(key=lambda r: (r.get("received_at", ""), r.get("id", 0)), reverse=True)
             totals = _compute_totals(matched)
+            matched = sort_rows(matched, filters.get("sort") or "", filters.get("dir") or "asc")
             total = len(matched)
             pages = max(1, (total + LIST_PAGE_SIZE - 1) // LIST_PAGE_SIZE)
             page = min(max(1, page), pages)
@@ -1100,6 +1136,9 @@ def _extract_filters(request: Request, settings: dict[str, str]) -> tuple[dict, 
         "carrier": (qp.get("carrier") or "").strip(),
         "driver": (qp.get("driver") or "").strip(),
         "tn": (qp.get("tn") or "").strip(),
+        "q": (qp.get("q") or "").strip()[:QUERY_MAX],
+        "sort": (qp.get("sort") or "").strip(),
+        "dir": (qp.get("dir") or "").strip().lower(),
         "page": _page_num(qp.get("page", "")),
     }
     return filters, explicit_dates
@@ -1116,6 +1155,7 @@ def _validate_filters(filters: dict) -> None:
         raise ApiError(422, "Неизвестная стадия реестра.")
     if filters["tn"] and filters["tn"] not in {"yes", "no"}:
         raise ApiError(422, "Фильтр ТН допускает значения: все, да или нет.")
+    check_sort(filters.get("sort", ""), filters.get("dir", ""))
 
 
 def _build_query(
@@ -1143,6 +1183,11 @@ def _build_query(
         params.append(("driver", merged["driver"]))
     if merged.get("tn"):
         params.append(("tn", merged["tn"]))
+    if merged.get("q"):
+        params.append(("q", merged["q"]))
+    if merged.get("sort"):
+        params.append(("sort", merged["sort"]))
+        params.append(("dir", merged.get("dir") or "asc"))
     page = int(merged.get("page") or 1)
     if page > 1:
         params.append(("page", str(page)))
@@ -1199,6 +1244,20 @@ def _render_reestr(
         qs = _build_query(filters, explicit_dates=True, demo_query=demo_query, stage=code, page=1)
         return f"/reestr?{qs}" if qs else "/reestr"
 
+    cur_sort = filters.get("sort") or ""
+    cur_dir = (filters.get("dir") or "asc") if cur_sort else ""
+
+    def sort_href(code: str) -> str:
+        # Повторный клик по той же колонке меняет направление, новая колонка начинает с возрастания.
+        new_dir = ("desc" if cur_dir == "asc" else "asc") if cur_sort == code else "asc"
+        qs = _build_query(filters, explicit_dates=True, demo_query=demo_query, sort=code, dir=new_dir, page=1)
+        return f"/reestr?{qs}"
+
+    def sort_state(code: str) -> str:
+        if cur_sort != code:
+            return "none"
+        return "ascending" if cur_dir == "asc" else "descending"
+
     # ВАЖНО ДЛЯ S3-6: выгрузка использует те же query-параметры фильтров.
     export_qs = _build_query(filters, explicit_dates=True, demo_query=demo_query, page=1)
     export_href = f"/reestr/export.xlsx?{export_qs}" if export_qs else "/reestr/export.xlsx"
@@ -1227,6 +1286,9 @@ def _render_reestr(
         "settings_labels": SETTINGS_LABELS,
         "reestr_stages": REESTR_STAGES,
         "stage_href": stage_href,
+        "sort_href": sort_href,
+        "sort_state": sort_state,
+        "sort_options": SORT_OPTIONS,
         "export_href": export_href,
         "demo_mode": mode == "demo",
         "demo_query": demo_query,

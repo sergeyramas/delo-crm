@@ -53,6 +53,7 @@ from app.parties import (
     whatsapp_href,
 )
 from app.scans import MAX_SCAN, driver_scan_view, org_card_brief, save_party_scan, scan_file
+from app.version import get_version
 
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
@@ -81,6 +82,7 @@ def _page_num(raw: str) -> int:
 
 
 templates.env.globals["stage_href"] = stage_href
+templates.env.globals["app_version"] = get_version
 
 ERRS = {
     "csrf": "Сессия формы устарела. Обновите страницу и повторите.",

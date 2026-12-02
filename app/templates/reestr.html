@@ -11,6 +11,12 @@
   {%- endif -%}
 {%- endmacro %}
 
+{% macro sort_th(code, label) -%}
+<th scope="col" class="sortable" aria-sort="{{ sort_state(code) }}">
+  <a class="sort-link{% if filters.sort == code %} is-active{% endif %}" href="{{ sort_href(code) }}" title="Сортировать: {{ label }}">{{ label }}<span class="sort-ind" aria-hidden="true">{% if filters.sort == code %}{% if filters.dir == 'desc' %}▼{% else %}▲{% endif %}{% else %}⇅{% endif %}</span></a>
+</th>
+{%- endmacro %}
+
 {% block body %}
 {% if demo_mode %}
 <div class="banner" role="status">Демо-режим: показаны тестовые строки (изменения сохраняются только в памяти, бэкенд <code>app.reestr</code> не подключён).</div>
@@ -45,6 +51,10 @@
   <h2>Фильтры</h2>
   <form class="reestr-filters" method="get" action="/reestr">
     {% if demo_query %}<input type="hidden" name="demo" value="1">{% endif %}
+    <div class="field reestr-search">
+      <label for="f-q">№ дела</label>
+      <input id="f-q" name="q" type="search" value="{{ filters.q }}" placeholder="Д-2026-0003 или часть: 0003" maxlength="40" autocomplete="off" enterkeyhint="search">
+    </div>
     <div class="field">
       <label for="f-date-from">Период с</label>
       <input id="f-date-from" name="date_from" type="date" value="{{ filters.date_from }}">
@@ -89,6 +99,22 @@
         <option value="no" {% if filters.tn == 'no' %}selected{% endif %}>нет</option>
       </select>
     </div>
+    <div class="field">
+      <label for="f-sort">Сортировка</label>
+      <select id="f-sort" name="sort">
+        <option value="">по умолчанию (новые сверху)</option>
+        {% for code, label in sort_options %}
+        <option value="{{ code }}" {% if filters.sort == code %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="f-dir">Порядок</label>
+      <select id="f-dir" name="dir">
+        <option value="asc" {% if filters.dir != 'desc' %}selected{% endif %}>по возрастанию</option>
+        <option value="desc" {% if filters.dir == 'desc' %}selected{% endif %}>по убыванию</option>
+      </select>
+    </div>
     <div class="reestr-filter-actions">
       <button class="btn" type="submit">Показать</button>
       <a class="btn ghost" href="{{ reestr_reset_href }}">Сбросить</a>
@@ -120,7 +146,7 @@
   </div>
   {% if not rows %}
   <div class="reestr-empty">
-    <p><b>Заявок за выбранный период нет.</b></p>
+    <p><b>{% if filters.q %}Дел с номером «{{ filters.q }}» за выбранный период нет.{% else %}Заявок за выбранный период нет.{% endif %}</b></p>
     <p class="mut">Попробуйте изменить период или <a href="{{ reestr_reset_href }}">сбросить фильтры</a>{% if filters.date_from or filters.date_to %} (или <a href="{{ reestr_all_href }}">показать все даты</a>){% endif %}.</p>
   </div>
   {% else %}
@@ -129,35 +155,35 @@
       <caption id="reestr-caption" class="vh">Реестр заявок по 17 полям</caption>
       <thead>
         <tr>
-          <th>№ дела</th>
+          {{ sort_th('number', '№ дела') }}
           {% if settings.pair_mode_customer == 'joined' %}
-          <th>1–2. Заявка заказчика</th>
+          {{ sort_th('f01', '1–2. Заявка заказчика') }}
           {% else %}
-          <th>1. № заявки заказчика</th>
-          <th>2. Дата заявки</th>
+          {{ sort_th('f01', '1. № заявки заказчика') }}
+          {{ sort_th('f02', '2. Дата заявки') }}
           {% endif %}
-          <th>3. Заказчик</th>
-          <th>4. ИНН заказчика</th>
-          <th>5. Юр. адрес заказчика</th>
-          <th>6. Маршрут</th>
-          <th>7. Водитель</th>
-          <th>8. Авто</th>
-          <th>9. Сумма</th>
-          <th>10. Оплата</th>
-          <th>11. Почтовый адрес</th>
-          <th>12. id</th>
-          <th>13. Перевозчик</th>
-          <th>14. ИНН перевозчика</th>
+          {{ sort_th('f03', '3. Заказчик') }}
+          {{ sort_th('f04', '4. ИНН заказчика') }}
+          {{ sort_th('f05', '5. Юр. адрес заказчика') }}
+          {{ sort_th('f06', '6. Маршрут') }}
+          {{ sort_th('f07', '7. Водитель') }}
+          {{ sort_th('f08', '8. Авто') }}
+          {{ sort_th('f09', '9. Сумма') }}
+          {{ sort_th('f10', '10. Оплата') }}
+          {{ sort_th('f11', '11. Почтовый адрес') }}
+          {{ sort_th('f12', '12. id') }}
+          {{ sort_th('f13', '13. Перевозчик') }}
+          {{ sort_th('f14', '14. ИНН перевозчика') }}
           {% if settings.pair_mode_ours == 'split' %}
-          <th>15а. № нашей заявки</th>
-          <th>15б. Дата нашей заявки</th>
+          {{ sort_th('f15', '15а. № нашей заявки') }}
+          {{ sort_th('f15d', '15б. Дата нашей заявки') }}
           {% else %}
-          <th>15. Наша заявка</th>
+          {{ sort_th('f15', '15. Наша заявка') }}
           {% endif %}
-          <th>16. Просьбы заказчика</th>
-          <th>17. ТН отправлены</th>
-          <th>Стадия</th>
-          <th>Обновлено (МСК)</th>
+          {{ sort_th('f16', '16. Просьбы заказчика') }}
+          {{ sort_th('f17', '17. ТН отправлены') }}
+          {{ sort_th('stage', 'Стадия') }}
+          {{ sort_th('updated', 'Обновлено (МСК)') }}
         </tr>
       </thead>
       <tbody>
@@ -203,6 +229,26 @@
       </tbody>
     </table>
   </div>
+  <ul class="reestr-cards" aria-label="Заявки реестра карточками">
+    {% for r in rows %}
+    <li class="reestr-cardrow">
+      <div class="rc-head">
+        <a class="num" href="{{ r.package_href or r.card_href }}">{{ r.number }}</a>
+        <span class="chip st-{{ r.reestr_stage }}">{{ r.stage_label }}</span>
+      </div>
+      <dl class="rc-body">
+        <div><dt>Заказчик</dt><dd>{{ show_cell(r.f03_customer, 'f03_customer', r.unparsed, r.manual) }}</dd></div>
+        <div><dt>Маршрут</dt><dd>{{ show_cell(r.f06_route, 'f06_route', r.unparsed, r.manual) }}</dd></div>
+        <div><dt>Сумма</dt><dd>{% if r.f09_amount_label %}<b>{{ r.f09_amount_label }}</b>{% else %}<span class="unparsed">не разобрано</span>{% endif %}</dd></div>
+        <div><dt>Дата заявки</dt><dd>{% if r.f02_order_date_label %}{{ r.f02_order_date_label }}{% else %}<span class="mut">—</span>{% endif %}</dd></div>
+      </dl>
+      <div class="rc-links">
+        <a class="btn small" href="{{ r.package_href or r.card_href }}">подробнее<span class="vh"> о деле {{ r.number }}</span></a>
+        <a class="btn small ghost" href="{{ r.card_href }}">{% if can_write %}Править{% else %}Карточка реестра{% endif %}<span class="vh"> {{ r.number }}</span></a>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
   <nav class="pager" aria-label="Страницы реестра">
     {% if pager.prev %}<a href="{{ pager.prev }}">Назад</a>{% endif %}
     <span>Страница {{ pager.page }} из {{ pager.pages }}</span>

@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from app.domain import LIST_PAGE_MAX, LIST_PAGE_SIZE
 from app.logic import ApiError, canonical_number
+from app.reestr_view import QUERY_MAX, case_query_matches, check_sort, sort_rows
 
 MSK = timezone(timedelta(hours=3))
 
@@ -619,11 +620,16 @@ def parse_filters(raw: dict | None, settings: dict, today: date) -> dict:
     else:
         limit = LIST_PAGE_SIZE
 
+    sort, sort_dir = check_sort(pick("sort"), pick("dir"))
+
     return {
         "date_from": date_from,
         "date_to": date_to,
         "date_by": date_by,
         "stage": stage,
+        "q": pick("q")[:QUERY_MAX],
+        "sort": sort,
+        "dir": sort_dir,
         "customer": pick("customer"),
         "carrier": pick("carrier"),
         "driver": pick("driver"),
@@ -733,7 +739,8 @@ def _load_matching(conn, filters: dict) -> list[dict]:
     rows = [dict(item) for item in conn.execute(sql, args).fetchall()]
     return [
         row for row in rows
-        if _contains(row["f03_customer"], filters["customer"])
+        if case_query_matches(row["number"], filters.get("q", ""))
+        and _contains(row["f03_customer"], filters["customer"])
         and _contains(row["f13_carrier"], filters["carrier"])
         and _contains(row["f07_driver"], filters["driver"])
     ]
@@ -745,6 +752,8 @@ def select_reestr(conn, raw: dict | None = None, *, now=None, paginate: bool = T
     filters = parse_filters(raw, settings, moment.date())
     matched = _load_matching(conn, filters)
     summary = totals(matched)
+    # Сортировка до разбивки на страницы: иначе порядок действует только внутри одной страницы.
+    matched = sort_rows(matched, filters["sort"], filters["dir"], id_source=settings.get("id_source", ""))
     total = summary["total"]
     limit = filters["limit"]
     pages = max(1, (total + limit - 1) // limit) if total else 1
