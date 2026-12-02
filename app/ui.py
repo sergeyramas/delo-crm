@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from app.domain import (
@@ -26,6 +26,12 @@ from app.domain import (
     now_iso,
 )
 from app.auth import role_label
+from app.checklist import (  # noqa: F401  (HUMAN_ROLES: реэкспорт для старых импортов)
+    HUMAN_ROLES,
+    can_access_carrier,
+    require_carrier_access,
+    require_package_access,
+)
 from app.logic import (
     ApiError,
     add_note,
@@ -52,7 +58,7 @@ from app.parties import (
     telegram_signature,
     whatsapp_href,
 )
-from app.scans import MAX_SCAN, driver_scan_view, org_card_brief, save_party_scan, scan_file
+from app.scans import MAX_SCAN, driver_scan_view, org_card_brief, resolve_under_files, save_party_scan, scan_file
 
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
@@ -149,6 +155,9 @@ def actor_name(request: Request) -> str:
 def grants(request: Request) -> dict:
     user = getattr(request.state, "user", None)
     if user is None:
+        # AUTH_MODE=off — локальный режим. proxy без личности не передаёт роль: прав на запись нет.
+        if request.app.state.settings.auth_mode == "proxy":
+            return {"can_write": False, "can_admin": False}
         return {"can_write": True, "can_admin": True}
     role = user.get("role_code") or ""
     return {"can_write": role in {"admin", "dispatcher"}, "can_admin": role == "admin"}
@@ -162,6 +171,28 @@ def require_writer(request: Request) -> None:
 def require_admin(request: Request) -> None:
     if not grants(request)["can_admin"]:
         raise ApiError(403, "role")
+
+
+def _proxy_without_user(request: Request) -> bool:
+    """AUTH_MODE=proxy не передаёт личность и роль: без Basic-логина ACL не проверить."""
+    return (
+        getattr(request.state, "user", None) is None
+        and request.app.state.settings.auth_mode == "proxy"
+    )
+
+
+def check_carrier_acl(request: Request, conn, carrier_id: int, *, need_pd: bool = True) -> None:
+    """ACL перевозчика внутри транзакции записи. Без пользователя: off — локальный режим, proxy — 401."""
+    if _proxy_without_user(request):
+        raise ApiError(401, "Нужен вход под своей учётной записью.")
+    require_carrier_access(conn, getattr(request.state, "user", None), int(carrier_id), need_pd=need_pd)
+
+
+def check_package_acl(request: Request, conn, package_id: int) -> None:
+    """Диспетчер меняет только свою заявку (dispatcher_login). proxy без личности — 401."""
+    if _proxy_without_user(request):
+        raise ApiError(401, "Нужен вход под своей учётной записью.")
+    require_package_access(conn, getattr(request.state, "user", None), int(package_id))
 
 
 def base_ctx(request: Request, active: str, current_id: int | None = None) -> dict:
@@ -392,6 +423,28 @@ def page_empty(request: Request):
     return templates.TemplateResponse(request, "missing.html", ctx)
 
 
+def _driver_pd_allowed(request: Request, conn, package: dict) -> bool:
+    """Можно ли показывать на экране сделки водителей и их персональные данные.
+
+    Без пользователя: off — да (локальный режим), proxy — нет. admin — да. Диспетчер — если ему
+    доступен перевозчик заявки (с ПД). Оператор и прочие роли — нет.
+    """
+    user = getattr(request.state, "user", None)
+    if user is None:
+        return not _proxy_without_user(request)
+    role = (user.get("role_code") or "").strip().lower()
+    if role == "admin":
+        return True
+    if role != "dispatcher":
+        return False
+    if not package.get("carrier_id"):
+        return True
+    return can_access_carrier(conn, user, int(package["carrier_id"]), need_pd=True)
+
+
+_DRIVER_PD_FIELDS = ("driver_name", "driver_phone", "driver_email", "driver_channel", "license_no", "passport_no")
+
+
 @router.get("/packages/{key}")
 def page_card(request: Request, key: str):
     db = request.app.state.db
@@ -400,18 +453,38 @@ def page_card(request: Request, key: str):
     except ApiError:
         ctx = base_ctx(request, "card")
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+    user = getattr(request.state, "user", None)
+    with db.tx() as conn:
+        if user is not None:
+            try:
+                require_package_access(conn, user, int(package["id"]))
+            except ApiError:
+                return PlainTextResponse("Нет доступа к заявке другого диспетчера.", status_code=403)
+        pd_ok = _driver_pd_allowed(request, conn, package)
     events, event_count = _events(db, package["id"])
     ctx = base_ctx(request, "card", current_id=package["id"])
+    haul = _haul(request, package)
+    linked = _linked(request, package)
+    shown = package
+    scans = driver_scan_view(db, package.get("driver_party_id"))
+    if not pd_ok:
+        # Оператор, proxy без личности и диспетчер без доступа к перевозчику: водителей, ссылку и сканы не видно.
+        shown = {**package, **{field: "" for field in _DRIVER_PD_FIELDS}, "driver_party_id": None}
+        haul = {**haul, "drivers": [], "driver": None, "same_person": False}
+        if isinstance(haul.get("carrier"), dict):
+            haul["carrier"] = {**haul["carrier"], "drivers": []}
+        linked = [item for item in linked if item.get("label") not in {"Паспорт", "ВУ"}]
+        scans = []
     ctx.update({
-        "p": package,
+        "p": shown,
         "events": events[-8:],
         "event_count": event_count,
         "docs": _docs(db, package["id"]),
-        "driver_scans": driver_scan_view(db, package.get("driver_party_id")),
+        "driver_scans": scans,
         "org_card": org_card_brief(db, package["id"]),
-        "haul": _haul(request, package),
+        "haul": haul,
         "tracks": _tracks(request, package),
-        "linked": _linked(request, package),
+        "linked": linked,
         "deal_tab": "card",
         "message_count": _message_count(db, package["id"]),
         "gps": _gps_package(request, package),
@@ -817,6 +890,38 @@ def _party_or_404(request: Request, party_id: int):
     return row, deals, deal_total, messages, signature
 
 
+def _driver_party_denied(request: Request, conn, row: dict) -> Response | None:
+    """Доступ к карточке водителя (party) и его сканам: только при праве на ПДн."""
+    if row.get("kind") != "driver":
+        return None
+    if _proxy_without_user(request):
+        return PlainTextResponse("Нужен вход под своей учётной записью.", status_code=401)
+    user = getattr(request.state, "user", None)
+    if user is None:
+        return None
+    role = (user.get("role_code") or "").strip().lower()
+    if role == "admin":
+        return None
+    forbidden = PlainTextResponse("Нет доступа к данным водителя.", status_code=403)
+    if role != "dispatcher":
+        return forbidden
+    pkgs = conn.execute(
+        "SELECT id, carrier_id, dispatcher_login FROM packages WHERE driver_party_id = ?",
+        (int(row["id"]),),
+    ).fetchall()
+    if not pkgs:
+        return None
+    for pkg in pkgs:
+        pkg_dict = dict(pkg)
+        try:
+            require_package_access(conn, user, int(pkg_dict["id"]))
+        except ApiError:
+            continue
+        if _driver_pd_allowed(request, conn, pkg_dict):
+            return None
+    return forbidden
+
+
 @router.get("/parties/{party_id}")
 def page_party(request: Request, party_id: int):
     loaded = _party_or_404(request, party_id)
@@ -824,6 +929,10 @@ def page_party(request: Request, party_id: int):
         ctx = base_ctx(request, "card")
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
     row, deals, deal_total, messages, _signature = loaded
+    with request.app.state.db.tx() as conn:
+        denied = _driver_party_denied(request, conn, row)
+    if denied is not None:
+        return denied
     party = public_party(row)
     back = request.query_params.get("from", "")
     back_id = int(back) if back.isdigit() else None
@@ -949,6 +1058,12 @@ async def party_scan_upload(request: Request, party_id: int):
     upload = form.get("file")
     try:
         check_csrf(request, form.get("csrf"))
+        require_writer(request)
+        with request.app.state.db.tx() as conn:
+            party_row = load_party(conn, party_id)
+            denied = _driver_party_denied(request, conn, party_row)
+            if denied is not None:
+                return denied
         blob = await _read_upload(upload)
         save_party_scan(
             request.app.state.db,
@@ -958,7 +1073,7 @@ async def party_scan_upload(request: Request, party_id: int):
             blob,
         )
     except ApiError as exc:
-        code = "csrf" if exc.message == "csrf" else "scan"
+        code = "csrf" if exc.message == "csrf" else ("role" if exc.message == "role" else "scan")
         return _redirect(f"/parties/{party_id}{suffix}", code)
     finally:
         close = getattr(upload, "close", None)
@@ -972,6 +1087,15 @@ async def party_scan_upload(request: Request, party_id: int):
 
 @router.get("/parties/{party_id}/scans/{kind}")
 def party_scan_download(request: Request, party_id: int, kind: str, download: int = 0):
+    with request.app.state.db.tx() as conn:
+        try:
+            party_row = load_party(conn, party_id)
+        except ApiError:
+            ctx = base_ctx(request, "card")
+            return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
+        denied = _driver_party_denied(request, conn, party_row)
+        if denied is not None:
+            return denied
     try:
         path, name, media = scan_file(request.app.state.db, party_id, kind)
     except ApiError:
@@ -986,11 +1110,64 @@ def party_scan_download(request: Request, party_id: int, kind: str, download: in
     )
 
 
+KARTOCHKA_NAME = "kartochka-perevozchika.pdf"
+
+
+def _kartochka_denied(request: Request, conn, row: dict) -> Response | None:
+    """Собранная карточка перевозчика содержит ПД водителя: доступ как к ПД перевозчика и заявки.
+
+    Владелец — files.carrier_id (перевозчик на момент сборки), а не текущий перевозчик заявки:
+    после смены перевозчика старый PDF не наследует права нового. Если carrier_id не записан
+    (унаследованный PDF без подтверждённого владельца) или карточка перевозчика удалена — только admin.
+    """
+    if _proxy_without_user(request):
+        return PlainTextResponse("Нужен вход под своей учётной записью.", status_code=401)
+    user = getattr(request.state, "user", None)
+    if user is None:
+        return None
+    forbidden = PlainTextResponse("Нет доступа к файлу.", status_code=403)
+    package = conn.execute(
+        "SELECT id, carrier_id FROM packages WHERE id = ?",
+        (row["package_id"],),
+    ).fetchone()
+    if package is None:
+        return forbidden
+    role = (user.get("role_code") or "").strip().lower()
+    owner = row.get("carrier_id")
+    try:
+        require_package_access(conn, user, int(package["id"]))
+        if not owner:
+            return None if role == "admin" else forbidden
+        exists = conn.execute("SELECT 1 FROM carriers WHERE id = ?", (int(owner),)).fetchone()
+        if exists is None:
+            return None if role == "admin" else forbidden
+        require_carrier_access(conn, user, int(owner), need_pd=True)
+    except ApiError:
+        return forbidden
+    return None
+
+
 @router.get("/files/{file_id}")
 def download(request: Request, file_id: int):
-    try:
-        path, name = file_path(request.app.state.db, file_id)
-    except ApiError:
+    db = request.app.state.db
+    missing = None
+    path = name = None
+    with db.tx() as conn:
+        found = conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
+        if found is None:
+            missing = True
+        else:
+            row = dict(found)
+            if str(row["stored_name"]).rsplit("/", 1)[-1] == KARTOCHKA_NAME:
+                denied = _kartochka_denied(request, conn, row)
+                if denied is not None:
+                    return denied
+            try:
+                path = resolve_under_files(db.data_dir, row["stored_name"])
+                name = row["original_name"]
+            except ApiError:
+                missing = True
+    if missing:
         ctx = base_ctx(request, "card")
         return templates.TemplateResponse(request, "missing.html", ctx, status_code=404)
     return FileResponse(path, filename=name, content_disposition_type="attachment")

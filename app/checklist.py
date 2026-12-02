@@ -103,22 +103,137 @@ def is_human_actor(actor: dict | None) -> bool:
     return True
 
 
+def actor_from_user(request_user: dict | None) -> dict | None:
+    """Актор строится только из проверенного пользователя (app/auth.py: login, role_code).
+
+    JSON-тело запроса сюда не попадает и права повысить не может.
+    """
+    if not isinstance(request_user, dict):
+        return None
+    login = clean(request_user.get("login"), 80)
+    role = clean(request_user.get("role_code"), 40).lower()
+    if not login or not role:
+        return None
+    return {"kind": "human", "id": login, "role": role}
+
+
 def parse_actor(raw, request_user: dict | None = None) -> dict | None:
-    if isinstance(raw, dict):
-        actor = {
-            "kind": clean(raw.get("kind"), 40).lower(),
-            "id": clean(raw.get("id") or raw.get("login"), 80),
-            "role": clean(raw.get("role") or raw.get("role_code"), 40).lower(),
-        }
-        if actor["kind"] or actor["id"] or actor["role"]:
-            return actor
-    if request_user:
-        return {
-            "kind": "human",
-            "id": clean(request_user.get("login") or request_user.get("id"), 80),
-            "role": clean(request_user.get("role_code") or request_user.get("role"), 40).lower(),
-        }
-    return None
+    """Оставлена ради импортов. `raw` из JSON игнорируется, берётся только request_user."""
+    return actor_from_user(request_user)
+
+
+def _norm_login(value) -> str:
+    return str(value or "").strip().lower()
+
+
+def can_access_carrier(conn, user: dict | None, carrier_id: int, *, need_pd: bool = False) -> bool:
+    """Доступ пользователя к карточке перевозчика.
+
+    user is None — экран без личного входа (AUTH_MODE=off/proxy, старые UI-тесты).
+    Новые маршруты /api/carriers/*/checklist* сами требуют пользователя (require_human_user).
+    admin — всё. Остальные не-диспетчеры — только карточка без ПДн (need_pd=False).
+    Диспетчер — свои карточки: owner_login либо dispatcher_login в заявках перевозчика;
+    карточка без владельца и без назначений общая.
+    """
+    if user is None:
+        return True
+    role = _norm_login(user.get("role_code"))
+    login = _norm_login(user.get("login"))
+    if role == "admin":
+        return True
+    if role != "dispatcher":
+        return not need_pd
+    carrier = _row(conn, "SELECT * FROM carriers WHERE id = ?", (carrier_id,))
+    if carrier is None:
+        # Несуществующую карточку отдаёт как 404 вызывающий код.
+        return True
+    owner = _norm_login(carrier.get("owner_login"))
+    rows = conn.execute(
+        "SELECT DISTINCT dispatcher_login FROM packages WHERE carrier_id = ? AND dispatcher_login != ''",
+        (carrier_id,),
+    ).fetchall()
+    assigned = {_norm_login(row["dispatcher_login"]) for row in rows}
+    assigned.discard("")
+    if owner:
+        return bool(login) and (owner == login or login in assigned)
+    if assigned:
+        return bool(login) and login in assigned
+    return True
+
+
+def require_carrier_access(conn, user: dict | None, carrier_id: int, *, need_pd: bool = False) -> None:
+    if not can_access_carrier(conn, user, carrier_id, need_pd=need_pd):
+        raise ApiError(403, "Нет доступа к карточке перевозчика.")
+
+
+def can_access_package(conn, user: dict | None, package_id: int) -> bool:
+    """Диспетчер работает со своей заявкой: если dispatcher_login задан, чужой диспетчер не допущен.
+
+    user is None — экран без личного входа (обрабатывает вызывающий код). admin и не-диспетчеры
+    здесь не ограничиваются: запись для оператора закрыта require_writer.
+    """
+    if user is None:
+        return True
+    if _norm_login(user.get("role_code")) != "dispatcher":
+        return True
+    row = _row(conn, "SELECT dispatcher_login FROM packages WHERE id = ?", (package_id,))
+    if row is None:
+        return True
+    owner = _norm_login(row.get("dispatcher_login"))
+    if not owner:
+        return True
+    return owner == _norm_login(user.get("login"))
+
+
+def require_package_access(conn, user: dict | None, package_id: int) -> None:
+    if not can_access_package(conn, user, package_id):
+        raise ApiError(403, "Нет доступа к заявке другого диспетчера.")
+
+
+def can_access_client(conn, user: dict | None, client_id: int) -> bool:
+    """Доступ к заказчику (parties kind=client) и его файлам.
+
+    user is None — экран без личного входа (off; proxy закрывает вызывающий код).
+    admin — всё. Диспетчер — если у заказчика нет заявок с dispatcher_login или среди них есть его.
+    Остальные роли — нет.
+    """
+    if user is None:
+        return True
+    role = _norm_login(user.get("role_code"))
+    if role == "admin":
+        return True
+    if role != "dispatcher":
+        return False
+    login = _norm_login(user.get("login"))
+    rows = conn.execute(
+        "SELECT DISTINCT dispatcher_login FROM packages WHERE client_id = ? AND dispatcher_login != ''",
+        (client_id,),
+    ).fetchall()
+    assigned = {_norm_login(row["dispatcher_login"]) for row in rows}
+    assigned.discard("")
+    return not assigned or (bool(login) and login in assigned)
+
+
+def require_client_access(conn, user: dict | None, client_id: int) -> None:
+    if not can_access_client(conn, user, client_id):
+        raise ApiError(403, "Нет доступа к заказчику другого диспетчера.")
+
+
+def check_fleet_ids(conn, carrier_id: int, vehicle_id: int | None, driver_id: int | None) -> None:
+    """vehicle_id/driver_id из запроса: нет такого — 404, чужого перевозчика — 403."""
+    _load_carrier(conn, carrier_id)
+    if vehicle_id is not None:
+        row = _row(conn, "SELECT carrier_id FROM vehicles WHERE id = ?", (vehicle_id,))
+        if row is None:
+            raise ApiError(404, "ТС не найдено.")
+        if int(row["carrier_id"]) != carrier_id:
+            raise ApiError(403, "ТС принадлежит другому перевозчику.")
+    if driver_id is not None:
+        row = _row(conn, "SELECT carrier_id FROM drivers WHERE id = ?", (driver_id,))
+        if row is None:
+            raise ApiError(404, "Водитель не найден.")
+        if int(row["carrier_id"]) != carrier_id:
+            raise ApiError(403, "Водитель принадлежит другому перевозчику.")
 
 
 def _row(conn, sql: str, args: tuple = ()):
@@ -368,7 +483,8 @@ def set_ati_absent(conn, carrier_id: int, payload: dict, request_user: dict | No
     """Человек отмечает, что кода ATI.SU нет. Пункт C-ATI становится green с заметкой «кода ATI нет»."""
     moment = moment or now_iso()
     _load_carrier(conn, carrier_id)
-    actor = parse_actor(payload.get("actor"), request_user)
+    # actor из JSON не читаем: только проверенный пользователь.
+    actor = actor_from_user(request_user)
     if not is_human_actor(actor):
         raise ApiError(403, "Отметку «кода ATI нет» ставит только человек.")
     if "ati_absent" not in payload or payload.get("ati_absent") in (None, ""):
@@ -458,6 +574,9 @@ def apply_system_status(conn, item_id: int, status: str, moment: str | None = No
     if status not in SYSTEM_STATUSES:
         raise ApiError(403, "Скрипт не ставит зелёную галочку и не отклоняет пункт.")
     item = _item_row(conn, item_id)
+    if file_id is None and item["status"] in HUMAN_STATUSES:
+        # Ручную проверку может снять только новый файл (upload_item_file), не простой PATCH.
+        raise ApiError(409, "Нельзя сбросить ручную проверку без загрузки нового файла.")
     return _write_status(
         conn,
         item,
@@ -633,8 +752,15 @@ def upload_item_file(
         (item["owner_type"], item["owner_id"], item["code"].lower(), stored, original, content_type, len(blob), moment),
     )
     file_id = int(cur.lastrowid)
-    updated = apply_system_status(conn, item["id"], "received", moment=moment, source="upload", file_id=file_id)
-    updated = apply_system_status(conn, updated["id"], "review", moment=moment, source="upload", file_id=file_id)
+    prior_note = ""
+    if item["status"] in HUMAN_STATUSES:
+        # Новый файл снимает green/rejected до review, но след ручной проверки остаётся в note
+        # (логин и время, без персональных данных водителя).
+        who = clean(item.get("reviewed_by"), 80) or "—"
+        when = clean(item.get("reviewed_at"), 40) or "—"
+        prior_note = clean(f"Заменён файл; ранее проверил {who} ({when}); было: {item['status']}", 300)
+    updated = apply_system_status(conn, item["id"], "received", moment=moment, source="upload", file_id=file_id, note=prior_note)
+    updated = apply_system_status(conn, updated["id"], "review", moment=moment, source="upload", file_id=file_id, note=prior_note)
     carrier_view = card_view(conn, carrier_id, vehicle_id=vehicle_id, driver_id=driver_id, moment=moment)
     carrier_view["item"] = _public_item(updated)
     return carrier_view
@@ -648,15 +774,22 @@ def patch_item(
     request_user: dict | None = None,
     moment: str | None = None,
 ) -> dict:
+    """Человеческий путь: green / rejected. Актор только из request_user, payload['actor'] игнорируется."""
     moment = moment or now_iso()
     item = _item_row(conn, item_id)
     if _carrier_id_for_item(conn, item) != carrier_id:
-        raise ApiError(404, "Пункт чек-листа не найден у этого перевозчика.")
+        raise ApiError(403, "Пункт чек-листа принадлежит другому перевозчику.")
     status = clean(payload.get("status"), 20).lower()
     if status not in HUMAN_STATUSES:
         raise ApiError(422, "Человек ставит только green или rejected.")
-    actor = parse_actor(payload.get("actor"), request_user)
+    actor = actor_from_user(request_user)
+    if not is_human_actor(actor):
+        raise ApiError(403, "Зелёную галочку и отклонение ставит только человек.")
     updated = apply_human_status(conn, item_id, status, actor, moment=moment, note=payload.get("note") or "")
+    return _item_view(conn, carrier_id, item, updated, payload, moment)
+
+
+def _item_view(conn, carrier_id: int, item: dict, updated: dict, payload: dict, moment: str) -> dict:
     vehicle_id = item["owner_id"] if item["owner_type"] == "vehicle" else payload.get("vehicle_id")
     driver_id = item["owner_id"] if item["owner_type"] == "driver" else payload.get("driver_id")
     view = card_view(
@@ -668,6 +801,32 @@ def patch_item(
     )
     view["item"] = _public_item(updated)
     return view
+
+
+def service_patch_item(conn, carrier_id: int, item_id: int, payload: dict, moment: str | None = None) -> dict:
+    """Сервисный шлюз /s/*: только received / review. green и rejected — всегда 403,
+    что бы ни лежало в payload['actor']."""
+    status = clean(payload.get("status"), 20).lower()
+    if status in HUMAN_STATUSES:
+        raise ApiError(
+            403,
+            "Ручные статусы green и rejected ставятся только человеком через авторизованный маршрут /api/...",
+        )
+    if status not in SYSTEM_STATUSES:
+        raise ApiError(422, "Сервис ставит только received или review.")
+    moment = moment or now_iso()
+    item = _item_row(conn, item_id)
+    if _carrier_id_for_item(conn, item) != carrier_id:
+        raise ApiError(403, "Пункт чек-листа принадлежит другому перевозчику.")
+    updated = apply_system_status(
+        conn,
+        item_id,
+        status,
+        moment=moment,
+        source=clean(payload.get("source"), 40) or "service",
+        note=payload.get("note") or "",
+    )
+    return _item_view(conn, carrier_id, item, updated, payload, moment)
 
 
 def _insert_training_carrier(conn, values: dict, moment: str) -> int:

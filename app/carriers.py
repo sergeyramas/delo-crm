@@ -399,15 +399,16 @@ def _sync_checklist(conn, carrier_id: int, moment: str) -> None:
     after_fleet_change(conn, carrier_id, moment)
 
 
-def create_carrier(conn, payload: dict, moment: str) -> dict:
+def create_carrier(conn, payload: dict, moment: str, owner_login: str = "") -> dict:
     values = _carrier_values(payload, partial=False)
+    owner = clean(owner_login, 80).lower()
     cur = conn.execute(
         """INSERT INTO carriers (
-            name, kind, inn, ogrn, phone, email, max_contact, tg_contact, wa_contact, note, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            name, kind, inn, ogrn, phone, email, max_contact, tg_contact, wa_contact, note, owner_login, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             values["name"], values["kind"], values["inn"], values["ogrn"], values["phone"], values["email"],
-            values["max_contact"], values["tg_contact"], values["wa_contact"], values["note"], moment, moment,
+            values["max_contact"], values["tg_contact"], values["wa_contact"], values["note"], owner, moment, moment,
         ),
     )
     carrier_id = int(cur.lastrowid)
@@ -616,9 +617,19 @@ def _driver_public(conn, driver_id: int) -> dict:
     return public_driver(dict(row), _one_file(files, "passport"), _one_file(files, "license"))
 
 
+def _delete_checklist_items(conn, owner_type: str, owner_id: int) -> None:
+    """Чек-лист удалённого владельца не должен пережить его id (в той же транзакции)."""
+    conn.execute(
+        "DELETE FROM checklist_items WHERE owner_type = ? AND owner_id = ?",
+        (owner_type, owner_id),
+    )
+
+
 def delete_carrier(conn, data_dir: Path, carrier_id: int) -> list[str]:
     _load_carrier(conn, carrier_id)
     stored = _stored_for_carrier(conn, carrier_id)
+    vehicle_ids = [int(row["id"]) for row in conn.execute("SELECT id FROM vehicles WHERE carrier_id = ?", (carrier_id,))]
+    driver_ids = [int(row["id"]) for row in conn.execute("SELECT id FROM drivers WHERE carrier_id = ?", (carrier_id,))]
     conn.execute(
         """UPDATE packages
            SET carrier_id = NULL, vehicle_id = NULL, driver_id = NULL
@@ -626,6 +637,11 @@ def delete_carrier(conn, data_dir: Path, carrier_id: int) -> list[str]:
         (carrier_id,),
     )
     _delete_file_rows(conn, stored)
+    _delete_checklist_items(conn, "carrier", carrier_id)
+    for vehicle_id in vehicle_ids:
+        _delete_checklist_items(conn, "vehicle", vehicle_id)
+    for driver_id in driver_ids:
+        _delete_checklist_items(conn, "driver", driver_id)
     conn.execute("DELETE FROM carriers WHERE id = ?", (carrier_id,))
     return stored
 
@@ -635,6 +651,7 @@ def delete_vehicle(conn, data_dir: Path, carrier_id: int, vehicle_id: int) -> li
     stored = [row["stored_name"] for row in _files_for(conn, "vehicle", vehicle_id)]
     conn.execute("UPDATE packages SET vehicle_id = NULL WHERE vehicle_id = ?", (vehicle_id,))
     _delete_file_rows(conn, stored)
+    _delete_checklist_items(conn, "vehicle", vehicle_id)
     conn.execute("DELETE FROM vehicles WHERE id = ?", (vehicle_id,))
     return stored
 
@@ -644,6 +661,7 @@ def delete_driver(conn, data_dir: Path, carrier_id: int, driver_id: int) -> list
     stored = [row["stored_name"] for row in _files_for(conn, "driver", driver_id)]
     conn.execute("UPDATE packages SET driver_id = NULL WHERE driver_id = ?", (driver_id,))
     _delete_file_rows(conn, stored)
+    _delete_checklist_items(conn, "driver", driver_id)
     conn.execute("DELETE FROM drivers WHERE id = ?", (driver_id,))
     return stored
 
@@ -744,12 +762,37 @@ def save_fleet_file(
     return _public_file(dict(saved))
 
 
+def fleet_file_carrier_id(conn, file_row: dict) -> int | None:
+    """К какому перевозчику относится файл: carrier → owner_id, vehicle/driver → carrier_id владельца."""
+    kind = file_row.get("owner_kind")
+    owner_id = file_row.get("owner_id")
+    if owner_id is None:
+        return None
+    if kind == "carrier":
+        return int(owner_id)
+    if kind == "vehicle":
+        row = conn.execute("SELECT carrier_id FROM vehicles WHERE id = ?", (owner_id,)).fetchone()
+    elif kind == "driver":
+        row = conn.execute("SELECT carrier_id FROM drivers WHERE id = ?", (owner_id,)).fetchone()
+    else:
+        return None
+    return int(row["carrier_id"]) if row else None
+
+
+def fleet_file_from_row(data_dir: Path, row: dict) -> tuple[Path, str, str]:
+    """Путь, имя и тип из строки, уже прочитанной и проверенной в транзакции.
+
+    Повторного SELECT по file_id нет: проверка доступа и выдача относятся к одной и той же записи.
+    """
+    path = resolve_under_files(data_dir, row["stored_name"])
+    return path, row["original_name"], row["content_type"]
+
+
 def fleet_file_path(db, file_id: int) -> tuple[Path, str, str]:
     row = db.one("SELECT * FROM fleet_files WHERE id = ?", (file_id,))
     if not row:
         raise ApiError(404, "Файл не найден.")
-    path = resolve_under_files(db.data_dir, row["stored_name"])
-    return path, row["original_name"], row["content_type"]
+    return fleet_file_from_row(db.data_dir, row)
 
 
 def readiness(expeditor: dict, carrier: dict | None, vehicle: dict | None, driver: dict | None) -> dict:
@@ -918,17 +961,19 @@ def store_kartochka(conn, data_dir: Path, package: dict, blob: bytes, moment: st
         "SELECT id FROM files WHERE package_id = ? AND stored_name = ?",
         (package["id"], stored),
     ).fetchone()
+    # Владелец PDF — перевозчик на момент сборки: в файле его водитель и реквизиты.
+    owner_carrier = int(package["carrier_id"]) if package.get("carrier_id") else None
     if row:
         file_id = int(row["id"])
         conn.execute(
-            "UPDATE files SET size = ?, created_at = ? WHERE id = ?",
-            (len(blob), moment, file_id),
+            "UPDATE files SET size = ?, created_at = ?, carrier_id = ? WHERE id = ?",
+            (len(blob), moment, owner_carrier, file_id),
         )
     else:
         cur = conn.execute(
-            """INSERT INTO files (package_id, stored_name, original_name, size, created_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (package["id"], stored, original, len(blob), moment),
+            """INSERT INTO files (package_id, stored_name, original_name, size, created_at, carrier_id)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (package["id"], stored, original, len(blob), moment, owner_carrier),
         )
         file_id = int(cur.lastrowid)
         conn.execute(

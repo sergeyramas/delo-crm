@@ -51,9 +51,17 @@ def create_app() -> FastAPI:
                     media_type="text/plain; charset=utf-8",
                 )
             request.state.user = user
-        elif mode == "proxy" and settings.ui_gate_secret:
-            if not _eq(request.headers.get("x-delo-gate", ""), settings.ui_gate_secret):
+        elif mode == "proxy":
+            if settings.ui_gate_secret and not _eq(request.headers.get("x-delo-gate", ""), settings.ui_gate_secret):
                 return PlainTextResponse("Нужен вход через nginx.", status_code=401)
+            # proxy сам не передаёт личность и роль. Если клиент всё же прислал валидный Basic,
+            # ставим user: тогда роли и ACL работают как в basic. Нет Basic — user остаётся None,
+            # а ПДн-маршруты и записи по перевозчикам такой запрос не получат.
+            header = request.headers.get("authorization", "")
+            if header:
+                user = authenticate(db, settings, header)
+                if user:
+                    request.state.user = user
         return None
 
     @app.middleware("http")
