@@ -251,9 +251,58 @@ a.f.is-on.f-loose{background:#b45309;color:#fff}
   td::before{content:attr(data-label);display:block;font-size:11px;color:#64748b;font-weight:600}
 }
 
+/* Реестр заявок (S3-5) */
+.banner.banner-err{background:#fef2f2;border-color:#fca5a5;color:#991b1b}
+.btn.danger{background:#b91c1c;color:#fff}
+.btn.danger.ghost{background:#fff;color:#b91c1c;border:2px solid #fca5a5}
+.reestr-head{align-items:center}
+.reestr-head-actions{display:flex;gap:8px;flex-wrap:wrap;max-width:100%}
+.reestr-filters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;align-items:end}
+.reestr-filter-actions{grid-column:1 / -1;display:flex;flex-wrap:wrap;gap:8px}
+.reestr-totals{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;margin-bottom:12px;font-size:15px}
+.reestr-table-bar{margin-bottom:10px;align-items:center}
+.reestr-excel-inline{display:none}
+.reestr-table-wrap{overflow:auto;max-width:100%;max-height:75vh;border:1px solid #e2e8f0;border-radius:8px}
+.reestr-table-wrap:focus-visible{outline:3px solid #ea580c;outline-offset:2px}
+.reestr-table th,.reestr-table td{padding:8px 10px;font-size:13px}
+.reestr-table th{white-space:nowrap}
+.nowrap{white-space:nowrap}
+.unparsed{color:#64748b;font-style:italic}
+.reestr-empty{padding:12px 0}
+.reestr-tag{font-size:11px;font-weight:600;padding:1px 6px;border-radius:6px;margin-left:4px}
+.reestr-tag.manual{background:#e0f2fe;color:#0369a1}
+.reestr-tag.unparsed{background:#f1f5f9;color:#64748b;font-style:italic}
+.reestr-diff{overflow-wrap:anywhere}
+
+.chip.st-prinyata{background:#64748b;color:#fff}
+.chip.st-podpisana{background:#0891b2;color:#fff}
+.chip.st-otpravlena{background:#7c3aed;color:#fff}
+.chip.st-zerkalo{background:#d97706;color:#fff}
+.chip.st-vygruzhen{background:#16a34a;color:#fff}
+.chip.st-tn_otpravleny{background:#2563eb;color:#fff}
+.chip.st-arhiv{background:#a16207;color:#fff}
+
+a.f.st-prinyata{border-color:#64748b;color:#64748b;background:#fff}
+a.f.st-podpisana{border-color:#0891b2;color:#0891b2;background:#fff}
+a.f.st-otpravlena{border-color:#7c3aed;color:#7c3aed;background:#fff}
+a.f.st-zerkalo{border-color:#d97706;color:#d97706;background:#fff}
+a.f.st-vygruzhen{border-color:#16a34a;color:#16a34a;background:#fff}
+a.f.st-tn_otpravleny{border-color:#2563eb;color:#2563eb;background:#fff}
+a.f.st-arhiv{border-color:#a16207;color:#a16207;background:#fff}
+
+a.f.is-on.st-prinyata{background:#64748b;color:#fff}
+a.f.is-on.st-podpisana{background:#0891b2;color:#fff}
+a.f.is-on.st-otpravlena{background:#7c3aed;color:#fff}
+a.f.is-on.st-zerkalo{background:#d97706;color:#fff}
+a.f.is-on.st-vygruzhen{background:#16a34a;color:#fff}
+a.f.is-on.st-tn_otpravleny{background:#2563eb;color:#fff}
+a.f.is-on.st-arhiv{background:#a16207;color:#fff}
+
 @media(max-width:900px){
+  .top{padding:12px}
   .wrap{padding:12px}
-  .kpis,.grid,.kb,.kb.tasks,.tl,.fields,.profile,.fleet-grid{grid-template-columns:1fr}
+  .kpis,.grid,.kb,.kb.tasks,.tl,.fields,.profile,.fleet-grid,.reestr-filters{grid-template-columns:1fr}
+  .reestr-excel-inline{display:inline-block}
   .tl div{border-top:0;border-left:5px solid #cbd5e1;padding:4px 8px}
   .tl div.st-nahodka{border-left-color:#0f766e}
   .tl div.st-na_odobrenii{border-left-color:#d97706}
@@ -265,4 +314,29 @@ a.f.is-on.f-loose{background:#b45309;color:#fff}
   .tl div.st-dostavlen{border-left-color:#16a34a}
   .tl div.st-originaly{border-left-color:#a16207}
   .doc{flex-direction:column;align-items:flex-start;gap:6px}
+}
+
+/* Реестр: сортировка по заголовкам, поиск по номеру дела, карточки на узком экране, подвал */
+.reestr-table th.sortable{padding:0}
+.reestr-table .sort-link{display:flex;align-items:center;gap:6px;padding:8px 10px;color:inherit;text-decoration:none;font-weight:700}
+.reestr-table .sort-link:hover{background:#e2e8f0}
+.reestr-table .sort-link:focus-visible{outline:3px solid #ea580c;outline-offset:-3px}
+.reestr-table .sort-ind{color:#94a3b8;font-size:12px}
+.reestr-table .sort-link.is-active{background:#fff7ed;color:#9a3412}
+.reestr-table .sort-link.is-active .sort-ind{color:#ea580c;font-size:14px}
+.reestr-cards{display:none;list-style:none;margin:0;padding:0}
+.reestr-cardrow{border:1px solid #e2e8f0;border-radius:10px;padding:12px;margin-bottom:10px;background:#fff}
+.rc-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
+.rc-head .num{font-size:16px}
+.rc-body{margin:0;display:grid;gap:6px}
+.rc-body div{display:grid;grid-template-columns:96px minmax(0,1fr);gap:8px}
+.rc-body dt{color:#64748b;font-size:12px}
+.rc-body dd{margin:0;overflow-wrap:anywhere}
+.rc-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.foot{padding:12px 28px 20px;color:#64748b;font-size:12px}
+.foot .ver{font-family:ui-monospace,Menlo,Consolas,monospace}
+@media(max-width:480px){
+  .reestr-table-wrap{display:none}
+  .reestr-cards{display:block}
+  .foot{padding:12px}
 }

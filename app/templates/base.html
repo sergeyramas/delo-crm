@@ -14,6 +14,7 @@
   <div><b>ATI Delivery · CRM</b></div>
   <nav class="nav" aria-label="Разделы">
     <a href="/" {% if active == 'list' %}class="on" aria-current="page"{% endif %}>Список</a>
+    <a href="/reestr" {% if active == 'reestr' %}class="on" aria-current="page"{% endif %}>Реестр заявок</a>
     <a href="/kanban" {% if active == 'kanban' %}class="on" aria-current="page"{% endif %}>Воронка</a>
     <a href="/carriers" {% if active == 'carriers' %}class="on" aria-current="page"{% endif %}>Перевозчики</a>
     <a href="/messages" {% if active == 'messages' %}class="on" aria-current="page"{% endif %}>Переписка</a>
@@ -41,5 +42,6 @@
   {% if note %}<div class="banner ok" role="status">{{ note }}</div>{% endif %}
   {% block body %}{% endblock %}
 </main>
+<footer class="foot">ATI Delivery · CRM · версия <span class="ver">{{ app_version() }}</span></footer>
 </body>
 </html>

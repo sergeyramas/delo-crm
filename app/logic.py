@@ -516,6 +516,13 @@ def create_inbound(db: Database, settings: Settings, payload: dict) -> dict:
     moment = now_iso()
     written: list[Path] = []
     created = True
+    reestr_fields = None
+    reestr_ignored: list[str] = []
+    reestr_result = None
+    if "reestr" in payload and payload.get("reestr") is not None:
+        from app.reestr import prepare_reestr
+
+        reestr_fields, reestr_ignored = prepare_reestr(payload.get("reestr"))
     try:
         with db.tx() as conn:
             existing = None
@@ -697,12 +704,33 @@ def create_inbound(db: Database, settings: Settings, payload: dict) -> dict:
                     None,
                     {"group": "agent", "status": "polucheno", "stage": "nahodka"},
                 )
+            if reestr_fields is not None:
+                from app.reestr import upsert_reestr
+
+                stage_for_reestr = existing["stage"] if existing else "nahodka"
+                reestr_result = upsert_reestr(
+                    conn,
+                    number,
+                    reestr_fields,
+                    actor="robot",
+                    via="robot",
+                    crm_stage=stage_for_reestr,
+                )
     except Exception:
         for path in written:
             path.unlink(missing_ok=True)
         raise
     log.info("inbound number=%s source=%s created=%s", number, source, created)
-    return {"id": package_id, "number": number, "status": status, "created": created}
+    body = {"id": package_id, "number": number, "status": status, "created": created}
+    if reestr_result is not None:
+        body["reestr"] = {
+            "number": reestr_result["number"],
+            "created": reestr_result["created"],
+            "changed": reestr_result["changed"],
+            "stage": reestr_result["stage"],
+        }
+        body["ignored"] = reestr_ignored
+    return body
 
 
 def _date_or_blank(value) -> str:
@@ -718,6 +746,13 @@ def apply_patch(db: Database, settings: Settings, key: str, payload: dict) -> di
     moment = now_iso()
     notify_pair = None
     snapshot = None
+    reestr_fields = None
+    reestr_ignored: list[str] = []
+    reestr_result = None
+    if "reestr" in payload and payload.get("reestr") is not None:
+        from app.reestr import prepare_reestr
+
+        reestr_fields, reestr_ignored = prepare_reestr(payload.get("reestr"))
     with db.tx() as conn:
         package = fetch_package(conn, key)
         old_status = package["status"]
@@ -805,7 +840,26 @@ def apply_patch(db: Database, settings: Settings, key: str, payload: dict) -> di
 
         fresh = dict(conn.execute("SELECT * FROM packages WHERE id = ?", (package["id"],)).fetchone())
         sync_from_package(conn, fresh, moment, payload)
+        if reestr_fields is not None:
+            from app.reestr import upsert_reestr
+
+            reestr_result = upsert_reestr(
+                conn,
+                package["number"],
+                reestr_fields,
+                actor="robot",
+                via="robot",
+                crm_stage=new_stage,
+            )
         snapshot = detail(conn, str(package["id"]))
+        if reestr_result is not None:
+            snapshot["reestr"] = {
+                "number": reestr_result["number"],
+                "created": reestr_result["created"],
+                "changed": reestr_result["changed"],
+                "stage": reestr_result["stage"],
+            }
+            snapshot["ignored"] = reestr_ignored
     if notify_pair and snapshot:
         maybe_notify(settings, snapshot["package"], notify_pair[0], notify_pair[1])
     return snapshot

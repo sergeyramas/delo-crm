@@ -25,7 +25,7 @@ from app.domain import (
     fmt_dt,
     now_iso,
 )
-from app.auth import role_label
+from app.auth import proxy_actor_name, proxy_who, role_label
 from app.logic import (
     ApiError,
     add_note,
@@ -53,6 +53,7 @@ from app.parties import (
     whatsapp_href,
 )
 from app.scans import MAX_SCAN, driver_scan_view, org_card_brief, save_party_scan, scan_file
+from app.version import get_version
 
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
@@ -81,6 +82,7 @@ def _page_num(raw: str) -> int:
 
 
 templates.env.globals["stage_href"] = stage_href
+templates.env.globals["app_version"] = get_version
 
 ERRS = {
     "csrf": "Сессия формы устарела. Обновите страницу и повторите.",
@@ -105,6 +107,10 @@ ERRS = {
     "gps_channel": "Канал инструкции: MAX, Telegram или почта водителя.",
     "gps_email": "В карточке водителя нет почты. Черновик на почту не записан.",
     "gps_driver": "На сделке нет водителя. Инструкцию отправить некуда.",
+    "reestr": "Проверьте поля реестра.",
+    "reestr_date": "Дата в формате ГГГГ-ММ-ДД.",
+    "reestr_stage": "Неизвестная стадия реестра.",
+    "reestr_settings": "Недопустимое значение настройки.",
 }
 
 WROTE = {
@@ -143,6 +149,8 @@ def actor_name(request: Request) -> str:
     user = getattr(request.state, "user", None)
     if user:
         return user["display_name"]
+    if request.app.state.settings.auth_mode == "proxy":
+        return proxy_actor_name(request.app.state.db, request.headers)
     return request.app.state.settings.display_name
 
 
@@ -171,6 +179,8 @@ def base_ctx(request: Request, active: str, current_id: int | None = None) -> di
     user = getattr(request.state, "user", None)
     if user:
         who = f"{user['display_name']} · {role_label(user['role_code'])}"
+    elif request.app.state.settings.auth_mode == "proxy":
+        who = proxy_who(request.app.state.db, request.headers)
     else:
         who = request.app.state.settings.display_name
     access = grants(request)
