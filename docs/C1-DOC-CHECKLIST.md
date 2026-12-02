@@ -7,15 +7,18 @@
 
 Паспорт (`V-PASSPORT`, `C-IP-ID`, `C-NP-ID`) нельзя перевести в `received`, `review` или `green` без флага согласия `pd_consent` / `consent`. При галочке «сам за рулём» (`user_is_carrier`) паспорт и телефон не дублируются, `V-RIGHT` не обязателен.
 
+Пункт `C-ATI` закрывается либо ручной зелёной галочкой (код указан), либо явной отметкой «кода ATI нет». Отметка ставит `carriers.ati_absent=1` и переводит пункт в `green` с заметкой «кода ATI нет» — он входит в «X из N» как обычный зелёный. Снятие отметки сбрасывает пункт в `empty`, если он был закрыт именно этой отметкой.
+
 ## API
 
-- `POST /s/checklists/c1-training` — создать учебные карточки (повтор не плодит дубли).
-- `GET /s/carriers/{id}/checklist` — пункты и счётчик.
+Все пути требуют секрет шлюза `X-Inbound-Secret`, как остальные `/s/*`.
+
+- `POST /s/checklists/c1-training` — создать учебные карточки (повтор не плодит дубли). Дополнительно нужен флаг окружения `C1_TRAINING_ENABLED=1` (только точное значение `1`; `true`/`yes`/`on` не включают). По умолчанию выключен. Если флаг выключен, ответ **404** «Учебный сид выключен.» — даже при верном секрете шлюза, чтобы на проде засев не прошёл.
+- `GET /s/carriers/{id}/checklist` — пункты, счётчик и флаги `pd_consent`, `ati_absent`.
 - `POST /s/carriers/{id}/checklist/consent` — учебный флаг согласия.
+- `POST /s/carriers/{id}/checklist/ati-absent` — отметка «кода ATI нет»: `{ "ati_absent": true, "actor": { "kind": "human", "id": "test-dispatcher", "role": "dispatcher" } }`. Роль только `dispatcher` или `admin`. Бот, скрипт и flash получают **403**. `{ "ati_absent": false, "actor": ... }` снимает отметку.
 - `POST /s/carriers/{id}/checklist/items/{code}/file` — загрузить учебный PNG/JPG/PDF.
 - `PATCH /s/carriers/{id}/checklist/items/{item_id}` — `{ "status": "green"|"rejected", "actor": { "kind": "human", "id": "test-dispatcher", "role": "dispatcher" }, "note": "..." }`.
-
-Все эти пути требуют секрет шлюза `X-Inbound-Secret`, как остальные `/s/*`.
 
 ## Тесты
 

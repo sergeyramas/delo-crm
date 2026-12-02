@@ -503,10 +503,12 @@ async def negotiations_add(request: Request, key: str):
 
 @router.post("/s/checklists/c1-training")
 async def checklist_c1_training(request: Request):
-    from app.checklist import seed_c1_training
+    from app.checklist import c1_training_enabled, seed_c1_training
     from app.domain import now_iso
 
     payload = await _json(request)
+    if not c1_training_enabled():
+        raise ApiError(404, "Учебный сид выключен.")
     with request.app.state.db.tx() as conn:
         ids = seed_c1_training(conn, now_iso())
     return {"ok": True, "ids": ids}
@@ -529,6 +531,22 @@ async def checklist_consent(request: Request, carrier_id: int):
     payload = await _json(request)
     with request.app.state.db.tx() as conn:
         return set_pd_consent(conn, carrier_id, payload, now_iso())
+
+
+@router.post("/s/carriers/{carrier_id}/checklist/ati-absent")
+async def checklist_ati_absent(request: Request, carrier_id: int):
+    from app.checklist import set_ati_absent
+    from app.domain import now_iso
+
+    payload = await _json(request)
+    with request.app.state.db.tx() as conn:
+        return set_ati_absent(
+            conn,
+            carrier_id,
+            payload,
+            request_user=getattr(request.state, "user", None),
+            moment=now_iso(),
+        )
 
 
 @router.post("/s/carriers/{carrier_id}/checklist/items/{code}/file")

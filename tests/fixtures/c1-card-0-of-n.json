@@ -3,6 +3,7 @@
   "kind": "ip",
   "self_driven": false,
   "pd_consent": false,
+  "ati_absent": false,
   "counter": {
     "x": 0,
     "n": 12,
