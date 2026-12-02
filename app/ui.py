@@ -25,7 +25,7 @@ from app.domain import (
     fmt_dt,
     now_iso,
 )
-from app.auth import role_label
+from app.auth import proxy_actor_name, proxy_who, role_label
 from app.logic import (
     ApiError,
     add_note,
@@ -149,6 +149,8 @@ def actor_name(request: Request) -> str:
     user = getattr(request.state, "user", None)
     if user:
         return user["display_name"]
+    if request.app.state.settings.auth_mode == "proxy":
+        return proxy_actor_name(request.app.state.db, request.headers)
     return request.app.state.settings.display_name
 
 
@@ -177,6 +179,8 @@ def base_ctx(request: Request, active: str, current_id: int | None = None) -> di
     user = getattr(request.state, "user", None)
     if user:
         who = f"{user['display_name']} · {role_label(user['role_code'])}"
+    elif request.app.state.settings.auth_mode == "proxy":
+        who = proxy_who(request.app.state.db, request.headers)
     else:
         who = request.app.state.settings.display_name
     access = grants(request)

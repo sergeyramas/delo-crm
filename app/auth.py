@@ -51,6 +51,64 @@ def role_label(code: str) -> str:
     return ROLES.get(code, code or "оператор")
 
 
+# Имя в шапке при AUTH_MODE=proxy. Nginx должен сам выставить заголовок
+# (proxy_set_header X-Remote-User $remote_user), иначе клиент может подставить своё.
+PROXY_USER_HEADERS = ("x-remote-user", "remote-user")
+PROXY_NAME_MAX = 80
+PROXY_ANON_NAME = "Пользователь"
+
+
+def sanitize_proxy_name(raw: str | None) -> str:
+    """Печатные символы, одна строка, не длиннее PROXY_NAME_MAX. Управление и переводы строк выкидываем."""
+    text = "".join(ch for ch in (raw or "") if ch.isprintable())
+    text = " ".join(text.split())
+    return text[:PROXY_NAME_MAX]
+
+
+def proxy_user_header(headers) -> str:
+    """Имя из заголовка прокси. Сначала X-Remote-User, затем Remote-User."""
+    for key in PROXY_USER_HEADERS:
+        value = sanitize_proxy_name(headers.get(key, ""))
+        if value:
+            return value
+    return ""
+
+
+def lookup_proxy_user(db: Database, login: str) -> dict[str, Any] | None:
+    if not login:
+        return None
+    row = db.one("SELECT * FROM users WHERE login = ? AND active = 1", (login,))
+    if row:
+        return dict(row)
+    folded = login.casefold()
+    for item in db.q("SELECT * FROM users WHERE active = 1"):
+        if (item["login"] or "").casefold() == folded:
+            return dict(item)
+    return None
+
+
+def proxy_who(db: Database, headers) -> str:
+    """Подпись в шапке: имя учётки, иначе текст заголовка, иначе «Пользователь»."""
+    login = proxy_user_header(headers)
+    if not login:
+        return PROXY_ANON_NAME
+    user = lookup_proxy_user(db, login)
+    if user:
+        return f"{user['display_name']} · {role_label(user['role_code'])}"
+    return login
+
+
+def proxy_actor_name(db: Database, headers) -> str:
+    """Имя для журнала: display_name учётки, иначе заголовок, иначе «Пользователь»."""
+    login = proxy_user_header(headers)
+    if not login:
+        return PROXY_ANON_NAME
+    user = lookup_proxy_user(db, login)
+    if user:
+        return user["display_name"]
+    return login
+
+
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ROUNDS)
