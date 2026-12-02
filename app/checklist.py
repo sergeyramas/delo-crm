@@ -127,10 +127,6 @@ def is_training_carrier(carrier: dict | None) -> bool:
     return bool(carrier.get("is_training"))
 
 
-TRAINING_FILE_MARKERS = ("учебн", "ucheb", "training", "test")
-TRAINING_FILE_MAX = 64 * 1024
-
-
 def is_synthetic_training_file(filename: str, blob: bytes | None) -> bool:
     """Синтетический учебный файл: допускаются ТОЛЬКО точные байты серверного TRAINING_PNG."""
     del filename
