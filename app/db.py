@@ -443,6 +443,54 @@ CREATE TABLE IF NOT EXISTS gps_polls (
 CREATE INDEX IF NOT EXISTS idx_gps_points_pkg ON gps_points(package_id, id);
 CREATE INDEX IF NOT EXISTS idx_gps_drafts_party ON gps_drafts(party_id, id);
 CREATE INDEX IF NOT EXISTS idx_gps_polls_party ON gps_polls(party_id, id);
+
+-- N3-6: планировщик напоминаний и эскалации.
+-- Цикл — один «заход» лестницы (4ч → 24ч → диспетчер → +24ч Андрей) для сущности.
+-- Состояние, автопауза и получатели живут здесь, а не в packages/tasks: модуль
+-- app/reminders.py самодостаточен и не зависит от карточки сделки.
+CREATE TABLE IF NOT EXISTS reminder_cycles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    cycle_key TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open',       -- open | closed | cancelled
+    autopause_active INTEGER NOT NULL DEFAULT 0,
+    is_training INTEGER NOT NULL DEFAULT 0,
+    targets_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(entity_type, entity_id, cycle_key)
+);
+CREATE INDEX IF NOT EXISTS idx_reminder_cycles_open
+    ON reminder_cycles(state, autopause_active);
+
+-- Одна строка = один шаг лестницы. UNIQUE(entity_type, entity_id, cycle_key, step)
+-- и уникальный idempotency_key не дают повторному тику отправить дубль.
+CREATE TABLE IF NOT EXISTS reminder_dispatches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    cycle_key TEXT NOT NULL,
+    step INTEGER NOT NULL CHECK (step BETWEEN 1 AND 4),
+    idempotency_key TEXT NOT NULL UNIQUE,
+    recipient_kind TEXT NOT NULL DEFAULT '',
+    recipient_name TEXT NOT NULL DEFAULT '',
+    target_max_user_id INTEGER,
+    target_is_training INTEGER NOT NULL DEFAULT 0,
+    body TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',   -- pending | sending | sent | blocked | cancelled | failed
+    scheduled_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    sent_at TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(entity_type, entity_id, cycle_key, step)
+);
+CREATE INDEX IF NOT EXISTS idx_reminder_dispatches_due
+    ON reminder_dispatches(status, scheduled_at);
 """
 
 
