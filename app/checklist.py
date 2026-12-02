@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 from pathlib import Path
 
@@ -78,6 +79,13 @@ TRAINING_PNG = bytes.fromhex(
 
 TEST_DISPATCHER = {"kind": "human", "id": "test-dispatcher", "role": "dispatcher"}
 TEST_ANDREY = {"kind": "human", "id": "test-andrey", "role": "admin"}
+ATI_ABSENT_NOTE = "кода ATI нет"
+
+
+def c1_training_enabled() -> bool:
+    """Учебный сид включается только точным значением «1». true/yes/on не считаются."""
+    return os.environ.get("C1_TRAINING_ENABLED", "") == "1"
+
 
 
 def is_human_actor(actor: dict | None) -> bool:
@@ -348,6 +356,48 @@ def set_pd_consent(conn, carrier_id: int, payload: dict, moment: str | None = No
     return card_view(conn, carrier_id, driver_id=int(driver_id) if driver_id else None, moment=moment)
 
 
+def _as_flag(value) -> int:
+    if value is True:
+        return 1
+    if value is False:
+        return 0
+    return 1 if str(value).strip().lower() in {"1", "true", "yes", "on"} else 0
+
+
+def set_ati_absent(conn, carrier_id: int, payload: dict, request_user: dict | None = None, moment: str | None = None) -> dict:
+    """Человек отмечает, что кода ATI.SU нет. Пункт C-ATI становится green с заметкой «кода ATI нет»."""
+    moment = moment or now_iso()
+    _load_carrier(conn, carrier_id)
+    actor = parse_actor(payload.get("actor"), request_user)
+    if not is_human_actor(actor):
+        raise ApiError(403, "Отметку «кода ATI нет» ставит только человек.")
+    if "ati_absent" not in payload or payload.get("ati_absent") in (None, ""):
+        raise ApiError(422, "Нужно поле ati_absent.")
+    flag = _as_flag(payload.get("ati_absent"))
+    conn.execute(
+        "UPDATE carriers SET ati_absent = ?, updated_at = ? WHERE id = ?",
+        (flag, moment, carrier_id),
+    )
+    sync_carrier_items(conn, carrier_id, moment)
+    item = find_item(conn, "carrier", carrier_id, "C-ATI")
+    if flag:
+        if item["status"] != "green" or item.get("note") == ATI_ABSENT_NOTE:
+            apply_human_status(
+                conn,
+                item["id"],
+                "green",
+                actor,
+                moment=moment,
+                note=ATI_ABSENT_NOTE,
+                source="manual",
+            )
+    else:
+        fresh = _item_row(conn, item["id"])
+        if fresh["status"] == "green" and fresh.get("note") == ATI_ABSENT_NOTE:
+            _write_status(conn, fresh, "empty", actor=actor, moment=moment, note="", allow_green=False)
+    return card_view(conn, carrier_id, moment=moment)
+
+
 def _write_status(
     conn,
     item: dict,
@@ -421,7 +471,7 @@ def apply_system_status(conn, item_id: int, status: str, moment: str | None = No
     )
 
 
-def apply_human_status(conn, item_id: int, status: str, actor: dict | None, moment: str | None = None, note: str = "") -> dict:
+def apply_human_status(conn, item_id: int, status: str, actor: dict | None, moment: str | None = None, note: str = "", source: str = "") -> dict:
     item = _item_row(conn, item_id)
     if status in HUMAN_STATUSES and item["code"] in PASSPORT_CODES and status == "green":
         carrier = _load_carrier(conn, _carrier_id_for_item(conn, item))
@@ -434,6 +484,7 @@ def apply_human_status(conn, item_id: int, status: str, actor: dict | None, mome
         actor=actor,
         moment=moment or now_iso(),
         note=note,
+        source=source,
         allow_green=True,
     )
 
@@ -524,6 +575,7 @@ def card_view(
         "kind_label": {"ip": "ИП", "ooo": "ООО", "self_employed": "Самозанятый"}.get(carrier.get("kind") or "", ""),
         "self_driven": self_driven,
         "pd_consent": bool(_flag(carrier, "pd_consent") or (driver and driver.get("consent"))),
+        "ati_absent": bool(_flag(carrier, "ati_absent")),
         "counter": _counter(items),
         "items": items,
     }
@@ -766,6 +818,7 @@ def card_json(view: dict) -> dict:
         "kind": view.get("kind"),
         "self_driven": view.get("self_driven"),
         "pd_consent": view.get("pd_consent"),
+        "ati_absent": view.get("ati_absent"),
         "counter": view.get("counter"),
         "items": [
             {

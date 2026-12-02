@@ -13,6 +13,8 @@ from app.checklist import (
     card_json,
     seed_c1_training,
 )
+import pytest
+
 from app.logic import ApiError
 from tests.conftest import SECRET
 
@@ -20,6 +22,12 @@ HEADERS = {"X-Inbound-Secret": SECRET}
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 ZERO_FIXTURE = FIXTURE_DIR / "c1-card-0-of-n.json"
 THREE_FIXTURE = FIXTURE_DIR / "c1-card-3-of-n.json"
+
+
+@pytest.fixture(autouse=True)
+def _enable_c1_training(env, monkeypatch):
+    # После conftest.env, который снимает флаг: сид в этих тестах включён.
+    monkeypatch.setenv("C1_TRAINING_ENABLED", "1")
 
 
 def _codes(view, required_only=False):
@@ -284,3 +292,70 @@ def test_c1_seed_helper_matches_api(client):
     view = _get(client, ids["ip"]["carrier_id"])
     assert "Тестов" in view["name"]
     assert view["kind"] == "ip"
+
+
+def test_c1_training_seed_requires_flag(client, monkeypatch):
+    # Выключен по умолчанию и при любом значении кроме точного «1».
+    for value in (None, "", "0", "true", "yes", "on"):
+        if value is None:
+            monkeypatch.delenv("C1_TRAINING_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("C1_TRAINING_ENABLED", value)
+        reply = client.post("/s/checklists/c1-training", headers=HEADERS, json={})
+        assert reply.status_code == 404, (value, reply.text)
+        assert "выключен" in reply.json()["error"].lower()
+
+    monkeypatch.setenv("C1_TRAINING_ENABLED", "1")
+    ok = client.post("/s/checklists/c1-training", headers=HEADERS, json={})
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["ok"] is True
+    assert ok.json()["ids"]["ip"]["carrier_id"]
+
+
+def test_c1_ati_absent_mark_and_unset(client):
+    ids = _seed(client)
+    carrier_id = ids["ip"]["carrier_id"]
+    start = _get(client, carrier_id)
+    x_before = start["counter"]["x"]
+    n = start["counter"]["n"]
+    assert start["ati_absent"] is False
+    assert _item(start, "C-ATI")["status"] == "empty"
+    assert _item(start, "C-ATI")["required"] is True
+
+    bot = client.post(
+        f"/s/carriers/{carrier_id}/checklist/ati-absent",
+        headers=HEADERS,
+        json={"ati_absent": True, "actor": {"kind": "bot", "id": "flash", "role": "agent"}},
+    )
+    assert bot.status_code == 403, bot.text
+    leftover = _get(client, carrier_id)
+    assert leftover["ati_absent"] is False
+    assert _item(leftover, "C-ATI")["status"] == "empty"
+    assert leftover["counter"]["x"] == x_before
+
+    marked = client.post(
+        f"/s/carriers/{carrier_id}/checklist/ati-absent",
+        headers=HEADERS,
+        json={"ati_absent": True, "actor": TEST_DISPATCHER},
+    )
+    assert marked.status_code == 200, marked.text
+    body = marked.json()
+    assert body["ati_absent"] is True
+    ati = _item(body, "C-ATI")
+    assert ati["status"] == "green"
+    assert ati["note"] == "кода ATI нет"
+    assert ati["reviewed_by"] == "test-dispatcher"
+    assert body["counter"]["x"] == x_before + 1
+    assert body["counter"]["n"] == n
+    assert body["counter"]["label"] == f"{x_before + 1} из {n}"
+
+    cleared = client.post(
+        f"/s/carriers/{carrier_id}/checklist/ati-absent",
+        headers=HEADERS,
+        json={"ati_absent": False, "actor": TEST_ANDREY},
+    )
+    assert cleared.status_code == 200, cleared.text
+    after = cleared.json()
+    assert after["ati_absent"] is False
+    assert _item(after, "C-ATI")["status"] == "empty"
+    assert after["counter"]["x"] == x_before
