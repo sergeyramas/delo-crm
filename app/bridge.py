@@ -1,7 +1,9 @@
 """Тонкий мост ramos ↔ delo-crm (ADR-E §2.2, задача N3-5).
 
-Только нечувствительная read-проекция C1 и одна узкая идемпотентная команда
-создания/привязки черновика. Ни ПДн, ни файлов, ни ручных статусов C1 здесь нет.
+Только нечувствительная read-проекция C1 и узкие идемпотентные команды.
+Ни ПДн, ни ручных статусов C1 здесь нет; единственный файл, который покидает
+CRM, — один подписанный PDF заказа (W4 N4-1, app/bridge_send.py), водительские
+документы не уходят никогда.
 
 Аутентификация — подписанный контекст живой человеческой сессии диспетчера:
   X-Bridge-Session: v1.<payload_b64url>.<sig_b64url>
@@ -733,3 +735,11 @@ async def carrier_draft(request: Request):
             (claims["sub"], claims["role"], idempotency_key, carrier_id, driver_id, moment),
         )
     return JSONResponse(response, status_code=200)
+
+
+# --- W4 N4-1 / N4-2c: отправка заказа и квитанция доставки -------------------
+# Те же подпись сессии/запроса и лимиты тела, что у N3-5 выше. Импорт в конце:
+# app/bridge_send.py берёт проверку подписи отсюда лениво, чтобы не было цикла.
+from app.bridge_send import router as bridge_send_router  # noqa: E402
+
+router.include_router(bridge_send_router)
