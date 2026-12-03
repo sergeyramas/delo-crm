@@ -1,6 +1,6 @@
 # Контракт `/s/driver/*` — driver-api-v1
 
-**Статус:** W2 (N2-2) — контракт и заглушки за фиче-флагами. Реальная запись — W3 (N3-2).
+**Статус:** W3 (N3-2) — рабочие маршруты и запись в SQLite под фиче-флагами. Заглушки W2 (`501`) оставлены в документе как история контракта.
 **Владелец данных:** `delo-crm` (System of Record). **Нейтрален** к 8а (Grok-бот) и 8б (скрипты / `max/gateway.py`): вызывающая сторона не важна, важны запрос и ответ.
 **Секретов, IP, хостов и реальных ПДн в документе нет.** Примеры — только учебные значения (`max_user_id >= 900000000000`, «Тестов Тест Тестович», `+7 900 000-00-00`).
 
@@ -28,7 +28,9 @@
 |---|---|---|
 | `DRIVER_API_V1_ENABLED` | `0` (выключен) | Все `/s/driver/*` после проверки `X-Inbound-Secret` отвечают `503` `driver_api_disabled`. |
 | `DRIVER_API_LIVE_USERS_ENABLED` | `0` | `max_user_id < 900000000000` отклоняются `403` `live_user_blocked`. |
+| `LIVE_MAX_USERS_ENABLED` | не задана | Глобальный рубильник живых MAX-пользователей. Если задана, живые `max_user_id` разрешены только при точном `"1"`; любое другое значение (`0`, `true`, `yes`, `on`, пустая строка) блокирует их `403` `live_user_blocked` даже при `DRIVER_API_LIVE_USERS_ENABLED=1` (fail-closed). Не задана — действует только `DRIVER_API_LIVE_USERS_ENABLED`. |
 | `PD_CONSENT_BLANK_APPROVED` | `0` | Реальные паспорта/ВУ запрещены; на учебной карточке допустим только встроенный учебный шаблон `TRAINING_PNG`. |
+| `DRIVER_INVITE_SIGNING_SECRET` | не задана | Необязательный ключ подписи приглашения (`HMAC-SHA256`). Не задан — `/bind` работает без подписи; задан — без верного `X-Invite-Proof` / `invite_proof` привязка отвечает `403` `invite_proof_invalid`. См. §4.3.0. |
 
 Флаги `DRIVER_API_V1_ENABLED` и `DRIVER_API_LIVE_USERS_ENABLED` читаются при старте приложения и включаются **только точным значением `"1"`** (без `strip()` и любой нормализации: `" 1 "`, `"1 "`, `" 1"`, `true`, `yes`, `on`, `2`, `01`, пустая строка и любые другие значения выключают флаг — контракт с ручными статусами и ПДн нельзя включить опечаткой в окружении).
 
@@ -39,22 +41,24 @@
 - **Транспорт:** HTTP + JSON, `Content-Type: application/json`.
 - **Аутентификация:** заголовок `X-Inbound-Secret` (сервисный секрет `/s/*`). Секрет в query и в теле не принимается. Секрет не заменяет вход человека: человеческие действия (`green`, `rejected`, «кода ATI нет») идут только через `/api/*` с Basic-сессией и (для действий от лица сотрудника) подписанным контекстом диспетчера (§4.3).
 - **Секрет на сервере пустой или короче 16 байт:** любой `/s/driver/*` отвечает `401` `unauthorized` — как при отсутствующем или неверном заголовке. `503` в этом случае запрещён: до аутентификации нельзя раскрывать состояние конфигурации и имя флага. Старые `/s/*` сохраняют прежнее поведение (`503` «Шлюз не настроен»).
-- **Идемпотентность:** все `POST` требуют `Idempotency-Key` — 8–128 печатных ASCII-символов без пробелов. Повтор с тем же ключом и тем же телом возвращает прежний результат; тот же ключ с другим телом — `409`.
+- **Идемпотентность:** все `POST` требуют `Idempotency-Key` — 8–128 печатных ASCII-символов без пробелов. Повтор с тем же ключом и тем же телом возвращает прежний результат; тот же ключ с другим телом — `409` `idempotency_conflict`. Конфликт ключа проверяется **раньше** бизнес-валидации полей: изменённое невалидное тело со старым ключом даёт `409`, а не `422`.
+- **Повтор не обходит гейты:** при идемпотентном повторе `consent`/`documents` заново проверяются текущая привязка `max_user_id` (`403` `binding_mismatch`) и, для паспорта/ВУ, действующее согласие с версией и хешем (`403` `needs_reconfirm`) и `PD_CONSENT_BLANK_APPROVED` (`403` `pd_blank_not_approved`). Если флаг выключили или согласие отозвали, повтор получает `403`, а новой записи не появляется.
 - **Ограничение тела:** не более 12 МБ; больше — `413` `payload_too_large`.
 - **Порядок проверок (строго):**
   1. `X-Inbound-Secret` (включая проверку, что серверный секрет настроен) — нет/неверный/серверный секрет пуст или короткий → `401` `unauthorized`; секрет без прав человека на человеческом маршруте → `403`.
   2. `DRIVER_API_V1_ENABLED` — выключен → `503`.
   3. Тело и JSON — пустое тело, битый JSON, не объект → `422` `invalid_json`.
-  4. `max_user_id` — не строго целое `> 0` → `422` `invalid_max_user_id` (в `GET` — только query-строка из 1–19 десятичных цифр без знака и пробелов; в `POST` — только JSON-`int`, не `bool`/`str`/`float`).
-  5. Live gate — `< 900000000000` при выключенном флаге → `403` `live_user_blocked`.
-  6. BLOCKER 1 — `status` ∈ {`green`, `rejected`} → `403` `manual_status_forbidden`; ключ `ati_absent` → `403` `ati_absent_forbidden`.
-  7. `apply_to_driver` — любой ключ, любое значение → `422` `apply_to_driver_forbidden`.
-  8. `Idempotency-Key` — невалидный → `422` `invalid_idempotency_key`.
-  9. Бизнес-гейты W3 (`B03`, `self_driven`, `invite_id`) — `409`.
-  10. Заглушка W2 — `501` `not_implemented_w3`.
+  4. BLOCKER 1 — `status` ∈ {`green`, `rejected`} → `403` `manual_status_forbidden`; ключ `ati_absent` → `403` `ati_absent_forbidden`.
+  5. Live gate — если `max_user_id` — валидный `int`: `< 900000000000` при выключенном `DRIVER_API_LIVE_USERS_ENABLED` или при `LIVE_MAX_USERS_ENABLED != "1"` (если переменная задана) → `403` `live_user_blocked`.
+  6. Конфликт идемпотентности — `Idempotency-Key` уже есть в `driver_idempotency` с другим телом или для другого маршрута → `409` `idempotency_conflict`.
+  7. `max_user_id` — в `POST` только JSON-`int` `> 0`, иначе → `422` `invalid_max_user_id` (в `GET` — только query-строка из 1–19 десятичных цифр без знака и пробелов).
+  8. `apply_to_driver` — любой ключ, любое значение → `422` `apply_to_driver_forbidden`.
+  9. `Idempotency-Key` — невалидный формат → `422` `invalid_idempotency_key`.
+  10. Бизнес-гейты W3 (`B03`, `self_driven`, `invite_id`, `invite_proof`) — `403`/`409`.
+  11. Бизнес-логика W3 — чтение/запись в SQLite (в W2 на этом шаге была заглушка `501`).
 - **Формат ошибки (единый для всех 5 маршрутов):** `{"ok": false, "error": "<код>", "message": "<текст для человека>"}`.
 - **Формат успеха:** `{"ok": true, "contract": "driver-api-v1", ...}`.
-- **Заглушка W2:** валидный запрос при включённом флаге возвращает `501` `{"ok": false, "error": "not_implemented_w3", "message": "Контракт /s/driver/* будет реализован в Волне W3 (N3-2).", "contract": "driver-api-v1", "stub": true}`.
+- **Заглушка W2 (историческая):** валидный запрос при включённом флаге возвращал `501` `{"ok": false, "error": "not_implemented_w3", "message": "Контракт /s/driver/* будет реализован в Волне W3 (N3-2).", "contract": "driver-api-v1", "stub": true}`. В W3 (N3-2) маршруты работают и отвечают `200`.
 
 ### 3.1. Инварианты (BLOCKER 1 — возврат запрещён)
 
@@ -87,7 +91,7 @@
   "enabled": true,
   "live_users_enabled": false,
   "pd_consent_blank_approved": false,
-  "stub": true
+  "stub": false
 }
 ```
 
@@ -114,12 +118,13 @@
   "checklist": {"green": 3, "total": 7},
   "consent_status": "active",
   "documents": ["V-PASSPORT", "V-RIGHT", "V-STS"],
-  "ati_absent": false
+  "ati_absent": false,
+  "bound": true
 }
 ```
 
 - `checklist` — «X из N»: только обязательные пункты C1 со статусом `green`.
-- `consent_status`: `absent` | `active` | `needs_reconfirm`.
+- `consent_status`: `absent` | `active` | `needs_reconfirm`. Для наёмного водителя (`self_driven=false`) — строго его личное согласие; согласие перевозчика не показывается. Для «сам за рулём» и привязки самого перевозчика допускается согласие на карточке перевозчика — это то же физическое лицо.
 - `documents` — коды пунктов C1 без имён файлов, путей и реквизитов.
 - `ati_absent` — только чтение агрегата; выставление через этот контракт запрещено.
 
@@ -153,9 +158,21 @@
 | `role` | string | да | `driver` \| `carrier` \| `carrier_driver` |
 | `carrier_id` | int | нет | `> 0`, если передан |
 | `driver_id` | int | нет | `> 0`, если передан |
-| `self_driven` | bool | нет | `true` — перевозчик сам за рулём; один субъект, без дубля |
+| `self_driven` | bool | нет | Только валидируется по типу. Значение из тела **не** назначает признак: он берётся строго из БД карточки (`drivers.user_is_carrier`). `true` при отсутствии признака в БД → `409` `self_driven_conflict` |
 
 **Запрещено:** `apply_to_driver` в любом виде → `422` `apply_to_driver_forbidden`; `status` ∈ {`green`, `rejected`} → `403` `manual_status_forbidden`; ключ `ati_absent` → `403` `ati_absent_forbidden`.
+
+**Источник `self_driven`:** ответ всегда отражает БД, а не тело запроса. Если `driver_id` передан — берётся `drivers.user_is_carrier` этого водителя; если только `carrier_id` — наличие у перевозчика водителя с `user_is_carrier=1` (он и привязывается). `self_driven=true` в JSON не создаёт и не повышает «сам за рулём»: при расхождении с БД — `409` `self_driven_conflict`.
+
+**Один водитель — одна привязка.** Если `driver_id` уже привязан в `driver_max_links` к другому `max_user_id`, привязка второго пользователя запрещена → `409` `binding_conflict`. Иначе второй MAX-пользователь смог бы писать согласие и документы на чужую карточку, зная только `driver_id`. Повторная привязка того же `max_user_id` к той же карточке разрешена (обновляет роль и `invite_id`).
+
+#### 4.3.0. Trust boundary: шлюз `bot-ati-delivery` → `delo-crm`
+
+`/bind` вызывает шлюз `bot-ati-delivery` (MAX-бот) **после** того, как приглашение `invite_id` погашено в `ramos` и субъект ПДн подтвердил его там. Сервисный секрет `X-Inbound-Secret` подтверждает только контур шлюза, но не само приглашение.
+
+- `DRIVER_INVITE_SIGNING_SECRET` **не задан** (по умолчанию): подпись не требуется — доверенный шлюз уже погасил приглашение в `ramos`.
+- `DRIVER_INVITE_SIGNING_SECRET` **задан**: каждая привязка обязана нести подпись приглашения — заголовок `X-Invite-Proof` (приоритет) или поле тела `invite_proof`. Подпись — `HMAC-SHA256` в hex по канонической строке `invite_id|max_user_id|carrier_id|driver_id`, где отсутствующая часть записывается пустой строкой (например, привязка только перевозчика: `inv-1|900000000001|10|`).
+- Подписи нет, она неверна или посчитана другим ключом → `403` `invite_proof_invalid`; состояние не меняется. Подпись проверяется **до** идемпотентности: повтор с уже использованным `Idempotency-Key`, но без действующей подписи тоже получает `403`.
 
 #### 4.3.1. Действие от лица сотрудника (ADR-E §2.2)
 
@@ -170,7 +187,7 @@
 
 Единственное исключение — не команда сотрудника: привязка **уже существующего** водителя по **погашенному** `invite_id` выполняется по сервисному секрету, потому что приглашение уже подтверждено самим субъектом ПДн в `ramos`. Такая привязка строго следует подтверждённому `invite_id` и **не создаёт новых прав допуска**: не меняет роль, не выдаёт доступ к чужим карточкам и не открывает ПДн. Повторное использование погашенного приглашения для другой карточки → `409` `invite_already_used`.
 
-В W2 контекст диспетчера не проверяется: запрос доходит до заглушки `501` и ничего не записывает. Обязательная проверка `X-Dispatcher-Context` на всех командах A2 — W3 (N3-2).
+В W2 контекст диспетчера не проверялся: запрос доходил до заглушки `501` и ничего не записывал. Проверка `X-Dispatcher-Context` на командах A2 вынесена в следующий шаг (см. §8); в N3-2 маршрут `bind` работает по сервисному секрету и не выдаёт прав человека.
 
 **Ответ `200` (W3):**
 
@@ -188,7 +205,9 @@
 }
 ```
 
-**Ошибки:** `401` `unauthorized` / `dispatcher_context_required`; `403` `live_user_blocked` / `manual_status_forbidden` / `ati_absent_forbidden` / `dispatcher_context_invalid` / `dispatcher_context_role_denied`; `409` `invite_expired` / `invite_already_used` / `self_driven_conflict` / `idempotency_conflict`; `422` `invalid_json` / `invalid_max_user_id` / `invalid_invite_id` / `invalid_role` / `apply_to_driver_forbidden` / `invalid_idempotency_key`; `503` `driver_api_disabled`.
+**Ошибки:** `401` `unauthorized` / `dispatcher_context_required`; `403` `live_user_blocked` / `manual_status_forbidden` / `ati_absent_forbidden` / `invite_proof_invalid` / `dispatcher_context_invalid` / `dispatcher_context_role_denied`; `409` `invite_expired` / `invite_already_used` / `self_driven_conflict` / `binding_conflict` / `idempotency_conflict`; `422` `invalid_json` / `invalid_max_user_id` / `invalid_invite_id` / `invalid_role` / `invalid_carrier_id` / `invalid_driver_id` / `invalid_self_driven` / `apply_to_driver_forbidden` / `invalid_idempotency_key`; `503` `driver_api_disabled`.
+
+**Переменная окружения:** `DRIVER_INVITE_SIGNING_SECRET` — необязательный ключ подписи приглашения (см. §4.3.0). В документации фиксируется только имя переменной; значение в репозиторий и контракт не попадает.
 
 ---
 
@@ -205,7 +224,8 @@
   "max_user_id": 900000000001,
   "driver_id": 20,
   "consent": true,
-  "blank_version": "pd-consent-v1",
+  "consent_version": "pd-consent-v1",
+  "document_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
   "source": "max_bot"
 }
 ```
@@ -215,10 +235,15 @@
 | `max_user_id` | int | да | `> 0`, только JSON-`int` |
 | `driver_id` | int | да | `> 0` |
 | `consent` | bool | да | только `true`; `false` — `422` |
-| `blank_version` | string | да | 1–64 символа, версия утверждённого бланка |
+| `consent_version` | string | да | 1–64 символа, версия утверждённого бланка |
+| `document_sha256` | string | да | 64 hex-символа, хеш подписанного бланка; сам документ не передаётся |
 | `source` | string | да | `max_bot` \| `web` \| `manual` |
 
 **Запрещено:** поле `apply_to_driver` в любом виде (в том числе `false`) → `422` `apply_to_driver_forbidden`; `status` ∈ {`green`, `rejected`} → `403` `manual_status_forbidden`; ключ `ati_absent` → `403` `ati_absent_forbidden`.
+
+**Гейт привязки:** `max_user_id` должен быть реально привязан в `driver_max_links` именно к этому `driver_id` и его `carrier_id`. Иначе — `403` `binding_mismatch`: чужой связкой нельзя записать согласие на другую карточку, зная только `driver_id`.
+
+**Действующее согласие и `b03_already_active`:** `409` `b03_already_active` возвращается только когда у водителя уже есть действующее согласие **с непустыми** `consent_version` и `consent_document_sha256`, и запрос пытается записать другую версию/бланк (повтор того же бланка — тоже `409`). Старое `consent=1` без версии бланка и хеша действующим не считается: `/consent` дописывает оба поля и возвращает `200`, закрывая `needs_reconfirm` без ручной правки БД.
 
 **Ответ `200` (W3):**
 
@@ -228,12 +253,13 @@
   "contract": "driver-api-v1",
   "driver_id": 20,
   "consent_status": "active",
-  "blank_version": "pd-consent-v1",
+  "consent_version": "pd-consent-v1",
+  "document_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
   "recorded_at": "2026-12-02T12:00:00+03:00"
 }
 ```
 
-**Ошибки:** `401` `unauthorized`; `403` `live_user_blocked` / `manual_status_forbidden` / `ati_absent_forbidden`; `409` `b03_already_active` / `idempotency_conflict`; `422` `invalid_json` / `invalid_max_user_id` / `invalid_driver_id` / `consent_required` / `apply_to_driver_forbidden` / `invalid_idempotency_key`; `503` `driver_api_disabled`.
+**Ошибки:** `401` `unauthorized`; `403` `live_user_blocked` / `manual_status_forbidden` / `ati_absent_forbidden` / `binding_mismatch`; `409` `b03_already_active` / `idempotency_conflict`; `422` `invalid_json` / `invalid_max_user_id` / `invalid_driver_id` / `consent_required` / `invalid_consent_version` / `invalid_document_sha256` / `invalid_source` / `apply_to_driver_forbidden` / `invalid_idempotency_key`; `503` `driver_api_disabled`.
 
 ---
 
@@ -265,8 +291,10 @@
 
 **Гейты:**
 
+- `max_user_id` должен быть привязан в `driver_max_links` именно к этому `driver_id` и его `carrier_id`; иначе → `403` `binding_mismatch`;
 - до `B03` (`consent_status != active`) файлы ПДн не принимаются → `409` `b03_consent_required`;
-- при `PD_CONSENT_BLANK_APPROVED=0` для паспорта/ВУ допускается только встроенный учебный шаблон `TRAINING_PNG`; любой другой файл → `409` `pd_blank_not_approved`;
+- для паспорта/ВУ (`V-PASSPORT` и коды паспорта, `V-LICENSE`) старого `consent=1` недостаточно: нужны непустые `consent_version` и `consent_document_sha256` действующего согласия (для «сам за рулём» допускается согласие на карточке перевозчика). Без них → `403` `needs_reconfirm`;
+- при `PD_CONSENT_BLANK_APPROVED=0` для паспорта/ВУ допускается только встроенный учебный шаблон `TRAINING_PNG` (точный `sha256`) на учебной карточке `is_training=1`; любой реальный скан или неучебная карточка → `403` `pd_blank_not_approved`;
 - поле `status` со значением `green` или `rejected` → `403` `manual_status_forbidden`;
 - присутствие `ati_absent` → `403` `ati_absent_forbidden`;
 - поле `apply_to_driver` в любом виде → `422` `apply_to_driver_forbidden`.
@@ -286,7 +314,7 @@
 
 `item_status` после загрузки — только `received` или `review`, никогда `green`/`rejected`.
 
-**Ошибки:** `401` `unauthorized`; `403` `live_user_blocked` / `manual_status_forbidden` / `ati_absent_forbidden`; `409` `b03_consent_required` / `pd_blank_not_approved` / `idempotency_conflict`; `422` `invalid_json` / `invalid_max_user_id` / `invalid_driver_id` / `invalid_code` / `invalid_filename` / `invalid_sha256` / `apply_to_driver_forbidden` / `invalid_idempotency_key`; `503` `driver_api_disabled`.
+**Ошибки:** `401` `unauthorized`; `403` `live_user_blocked` / `manual_status_forbidden` / `ati_absent_forbidden` / `binding_mismatch` / `pd_blank_not_approved` / `needs_reconfirm`; `409` `b03_consent_required` / `idempotency_conflict`; `422` `invalid_json` / `invalid_max_user_id` / `invalid_driver_id` / `invalid_code` / `invalid_filename` / `invalid_sha256` / `apply_to_driver_forbidden` / `invalid_idempotency_key`; `503` `driver_api_disabled`.
 
 ---
 
@@ -298,12 +326,16 @@
 |---|---|---|---|
 | `401` | `unauthorized` | нет/неверный `X-Inbound-Secret`; серверный секрет пуст или короче 16 байт (никогда не `503`) | нет |
 | `401` | `dispatcher_context_required` | нет `X-Dispatcher-Context` при любом вызове команды A2 от лица сотрудника — создание и привязка карточки (W3) | нет |
-| `403` | `live_user_blocked` | живой `max_user_id` при выключенном live-флаге | нет |
+| `403` | `live_user_blocked` | живой `max_user_id` при выключенном `DRIVER_API_LIVE_USERS_ENABLED` или при `LIVE_MAX_USERS_ENABLED != "1"` | нет |
 | `403` | `manual_status_forbidden` | попытка выставить `green`/`rejected` сервисом | нет |
 | `403` | `ati_absent_forbidden` | попытка выставить «кода ATI нет» сервисом | нет |
+| `403` | `binding_mismatch` | `max_user_id` не привязан в `driver_max_links` к этому `driver_id`/`carrier_id` | нет, сначала `bind` |
+| `403` | `needs_reconfirm` | паспорт/ВУ при согласии без `consent_version` / `consent_document_sha256` | нет, повторное согласие |
+| `403` | `invite_proof_invalid` | задан `DRIVER_INVITE_SIGNING_SECRET`, а подпись приглашения отсутствует/неверна | нет, перевыпустить приглашение |
 | `403` | `dispatcher_context_invalid` / `dispatcher_context_role_denied` | контекст диспетчера неверен/истёк или роль ниже `admin`/`dispatcher` (W3) | нет |
 | `409` | `b03_consent_required` | нет личного согласия ПДн | нет, сначала `B03` |
-| `409` | `pd_blank_not_approved` | реальный паспорт/ВУ до утверждения бланка | нет |
+| `409` | `b03_already_active` | личное согласие уже действует с версией и хешем бланка; запись другой версии запрещена | нет, сверить бланк |
+| `403` | `pd_blank_not_approved` | реальный паспорт/ВУ до утверждения бланка | нет |
 | `409` | `invite_expired` / `invite_already_used` / `self_driven_conflict` / `idempotency_conflict` | конфликт состояния приглашения/привязки/ключа | нет, сверить состояние |
 | `413` | `payload_too_large` | тело больше 12 МБ | нет, уменьшить тело |
 | `422` | `invalid_json` | пустое тело, битый JSON или JSON не объект | нет, исправить тело |
@@ -366,18 +398,28 @@ Retry-политика: `401`/`403`/`409`/`413`/`422`/`501` не ретраят�
               "live_user_blocked",
               "manual_status_forbidden",
               "ati_absent_forbidden",
+              "binding_mismatch",
+              "needs_reconfirm",
               "dispatcher_context_invalid",
               "dispatcher_context_role_denied",
               "invalid_json",
               "invalid_max_user_id",
+              "invalid_driver_id",
+              "invalid_consent_version",
+              "invalid_document_sha256",
+              "invalid_source",
               "apply_to_driver_forbidden",
               "invalid_idempotency_key",
               "payload_too_large",
+              "b03_already_active",
               "b03_consent_required",
               "pd_blank_not_approved",
               "invite_expired",
               "invite_already_used",
+              "invite_proof_invalid",
               "self_driven_conflict",
+              "binding_conflict",
+              "document_locked",
               "idempotency_conflict",
               "not_implemented_w3"
             ]
@@ -405,7 +447,7 @@ Retry-политика: `401`/`403`/`409`/`413`/`422`/`501` не ретраят�
           "enabled": {"const": true},
           "live_users_enabled": {"type": "boolean"},
           "pd_consent_blank_approved": {"type": "boolean"},
-          "stub": {"const": true}
+          "stub": {"const": false}
         }
       },
       "Status": {
@@ -420,14 +462,15 @@ Retry-политика: `401`/`403`/`409`/`413`/`422`/`501` не ретраят�
           "checklist",
           "consent_status",
           "documents",
-          "ati_absent"
+          "ati_absent",
+          "bound"
         ],
         "properties": {
           "ok": {"const": true},
           "contract": {"const": "driver-api-v1"},
           "max_user_id": {"$ref": "#/components/schemas/MaxUserId"},
-          "carrier_id": {"type": "integer", "minimum": 1},
-          "driver_id": {"type": "integer", "minimum": 1},
+          "carrier_id": {"type": ["integer", "null"], "minimum": 1},
+          "driver_id": {"type": ["integer", "null"], "minimum": 1},
           "self_driven": {"type": "boolean"},
           "checklist": {
             "type": "object",
@@ -439,7 +482,8 @@ Retry-политика: `401`/`403`/`409`/`413`/`422`/`501` не ретраят�
           },
           "consent_status": {"enum": ["absent", "active", "needs_reconfirm"]},
           "documents": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
-          "ati_absent": {"type": "boolean"}
+          "ati_absent": {"type": "boolean"},
+          "bound": {"type": "boolean", "description": "Есть ли привязка max_user_id; при false carrier_id/driver_id = null."}
         }
       },
       "BindRequest": {
@@ -465,8 +509,8 @@ Retry-политика: `401`/`403`/`409`/`413`/`422`/`501` не ретраят�
             "required": ["max_user_id", "carrier_id", "driver_id", "self_driven"],
             "properties": {
               "max_user_id": {"$ref": "#/components/schemas/MaxUserId"},
-              "carrier_id": {"type": "integer", "minimum": 1},
-              "driver_id": {"type": "integer", "minimum": 1},
+              "carrier_id": {"type": ["integer", "null"], "minimum": 1},
+              "driver_id": {"type": ["integer", "null"], "minimum": 1},
               "self_driven": {"type": "boolean"}
             }
           },
@@ -475,24 +519,26 @@ Retry-политика: `401`/`403`/`409`/`413`/`422`/`501` не ретраят�
       },
       "ConsentRequest": {
         "type": "object",
-        "required": ["max_user_id", "driver_id", "consent", "blank_version", "source"],
+        "required": ["max_user_id", "driver_id", "consent", "consent_version", "document_sha256", "source"],
         "properties": {
           "max_user_id": {"$ref": "#/components/schemas/MaxUserId"},
           "driver_id": {"type": "integer", "minimum": 1},
           "consent": {"const": true},
-          "blank_version": {"type": "string", "minLength": 1, "maxLength": 64},
+          "consent_version": {"type": "string", "minLength": 1, "maxLength": 64},
+          "document_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
           "source": {"enum": ["max_bot", "web", "manual"]}
         }
       },
       "ConsentResponse": {
         "type": "object",
-        "required": ["ok", "contract", "driver_id", "consent_status", "blank_version", "recorded_at"],
+        "required": ["ok", "contract", "driver_id", "consent_status", "consent_version", "document_sha256", "recorded_at"],
         "properties": {
           "ok": {"const": true},
           "contract": {"const": "driver-api-v1"},
           "driver_id": {"type": "integer", "minimum": 1},
           "consent_status": {"enum": ["active", "needs_reconfirm"]},
-          "blank_version": {"type": "string", "minLength": 1, "maxLength": 64},
+          "consent_version": {"type": "string", "minLength": 1, "maxLength": 64},
+          "document_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
           "recorded_at": {"type": "string", "format": "date-time"}
         }
       },
@@ -678,8 +724,8 @@ Retry-политика: `401`/`403`/`409`/`413`/`422`/`501` не ретраят�
 
 ## 8. Открытые пункты W3 (N3-2)
 
-- Реальные чтение/запись карточек, связки `self_driven`, согласий и метаданных файлов.
-- Проверка `X-Dispatcher-Context` при любом вызове команды A2 от лица сотрудника — создание и привязка карточки (ADR-E §2.2).
+- ✅ Реальные чтение/запись привязки MAX, личных согласий (`consent_version` + `document_sha256`) и метаданных файлов — реализовано в `app/driver_api.py`.
+- Проверка `X-Dispatcher-Context` при любом вызове команды A2 от лица сотрудника (ADR-E §2.2) — следующий шаг, в N3-2 не входит.
 - Проверка `invite_id` по `trip_id` и статусу рейса на стороне `ramos`.
-- Загрузка содержимого файла после `B03` с проверкой `sha256` и учебного шаблона.
+- Загрузка содержимого файла после `B03` с проверкой `sha256` и учебного шаблона: контракт принимает только метаданные; содержимое — отдельным маршрутом.
 - Каскад при отзыве согласия (`consent_revoked_at`) — за пределами W1–W4 (ADR-E §2.4).

@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.checklist import TRAINING_PNG, seed_c1_training
 from tests.conftest import SECRET
 
 HEADERS = {"X-Inbound-Secret": SECRET}
 KEY = {"Idempotency-Key": "test-idempotency-key-0001"}
 TRAINING_ID = 900000000001
 LIVE_ID = 123456
+TRAINING_SHA256 = hashlib.sha256(TRAINING_PNG).hexdigest()
 DOCS_PATH = Path(__file__).resolve().parents[1] / "docs" / "contracts" / "driver-api-v1.md"
 
 BIND = {
@@ -26,7 +29,8 @@ CONSENT = {
     "max_user_id": TRAINING_ID,
     "driver_id": 20,
     "consent": True,
-    "blank_version": "pd-consent-v1",
+    "consent_version": "pd-consent-v1",
+    "document_sha256": "0" * 64,
     "source": "max_bot",
 }
 DOCUMENTS = {
@@ -34,7 +38,7 @@ DOCUMENTS = {
     "driver_id": 20,
     "code": "V-PASSPORT",
     "filename": "training-passport.png",
-    "sha256": "0" * 64,
+    "sha256": TRAINING_SHA256,
 }
 
 POST_ROUTES = {
@@ -51,6 +55,10 @@ def _client(env, monkeypatch, *, v1: bool | None, live: bool | None = None) -> T
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, "1" if value else "0")
+    if live:
+        monkeypatch.setenv("LIVE_MAX_USERS_ENABLED", "1")
+    else:
+        monkeypatch.delenv("LIVE_MAX_USERS_ENABLED", raising=False)
     monkeypatch.delenv("PD_CONSENT_BLANK_APPROVED", raising=False)
     from app.main import create_app
 
@@ -73,7 +81,7 @@ def _build(
     secret: str | None = None,
 ) -> TestClient:
     """Приложение с сырыми значениями окружения (без нормализации bool)."""
-    for name in ("DRIVER_API_V1_ENABLED", "DRIVER_API_LIVE_USERS_ENABLED"):
+    for name in ("DRIVER_API_V1_ENABLED", "DRIVER_API_LIVE_USERS_ENABLED", "LIVE_MAX_USERS_ENABLED"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("PD_CONSENT_BLANK_APPROVED", raising=False)
     for name, value in (flags or {}).items():
@@ -83,6 +91,45 @@ def _build(
     from app.main import create_app
 
     return TestClient(create_app())
+
+
+def _seed(client: TestClient) -> dict:
+    """Учебные карточки C1: перевозчик ИП + наёмный водитель (без реальных ПДн)."""
+    with client.app.state.db.tx() as conn:
+        return seed_c1_training(conn)
+
+
+def _body_for(route: str, ids: dict) -> dict:
+    driver_id = ids["ip"]["driver_id"]
+    carrier_id = ids["ip"]["carrier_id"]
+    if route == "/s/driver/bind":
+        return {**BIND, "carrier_id": carrier_id, "driver_id": driver_id}
+    if route == "/s/driver/consent":
+        return {**CONSENT, "driver_id": driver_id}
+    return {**DOCUMENTS, "driver_id": driver_id}
+
+
+def _bind_training(
+    client: TestClient,
+    ids: dict,
+    *,
+    max_user_id: int = TRAINING_ID,
+    key: str = "key-auto-bind-0001",
+) -> None:
+    """consent/documents требуют привязки max_user_id к этому водителю и перевозчику."""
+    reply = client.post(
+        "/s/driver/bind",
+        headers={**HEADERS, "Idempotency-Key": key},
+        json={
+            "max_user_id": max_user_id,
+            "invite_id": f"inv-auto-{ids['ip']['driver_id']}-{max_user_id}",
+            "role": "driver",
+            "carrier_id": ids["ip"]["carrier_id"],
+            "driver_id": ids["ip"]["driver_id"],
+            "self_driven": False,
+        },
+    )
+    assert reply.status_code == 200, reply.text
 
 
 # --- 1. По умолчанию контракт выключен -------------------------------------
@@ -133,7 +180,7 @@ def test_health_reports_contract_without_secret_leak(env, monkeypatch):
     assert body["contract"] == "driver-api-v1"
     assert body["enabled"] is True
     assert body["live_users_enabled"] is False
-    assert body["stub"] is True
+    assert body["stub"] is False
     assert SECRET not in reply.text
 
 
@@ -235,19 +282,29 @@ def test_status_rejects_bad_max_user_id(env, monkeypatch, params):
     assert reply.json()["error"] == "invalid_max_user_id"
 
 
-def test_valid_training_requests_return_w3_stub(env, monkeypatch):
+def test_valid_training_requests_return_200(env, monkeypatch):
     client = _client(env, monkeypatch, v1=True, live=False)
+    ids = _seed(client)
     status = client.get("/s/driver/status", headers=HEADERS, params={"max_user_id": TRAINING_ID})
-    replies = [status]
-    for route, body in POST_ROUTES.items():
-        replies.append(client.post(route, headers={**HEADERS, **KEY}, json=body))
-    for reply in replies:
-        assert reply.status_code == 501, reply.text
+    assert status.status_code == 200, status.text
+    assert status.json()["bound"] is False
+
+    replies = []
+    for route in POST_ROUTES:
+        replies.append(
+            client.post(
+                route,
+                headers={**HEADERS, "Idempotency-Key": f"key-{route.rsplit('/', 1)[-1]}-0001"},
+                json=_body_for(route, ids),
+            )
+        )
+    for route, reply in zip(POST_ROUTES, replies):
+        assert reply.status_code == 200, (route, reply.text)
         body = reply.json()
-        assert body["ok"] is False
-        assert body["error"] == "not_implemented_w3"
+        assert body["ok"] is True
         assert body["contract"] == "driver-api-v1"
-        assert body["stub"] is True
+        assert body["idempotent_replay"] is False
+        assert body.get("error") is None
 
 
 # --- 3. Живые пользователи разрешены явно ----------------------------------
@@ -260,15 +317,17 @@ def test_live_users_enabled_allows_real_max_user(env, monkeypatch):
     assert health.json()["live_users_enabled"] is True
 
     status = client.get("/s/driver/status", headers=HEADERS, params={"max_user_id": LIVE_ID})
-    assert status.status_code == 501, status.text
-    assert status.json()["error"] == "not_implemented_w3"
+    assert status.status_code == 200, status.text
+    assert status.json()["max_user_id"] == LIVE_ID
+    assert status.json()["bound"] is False
 
     bind = client.post(
         "/s/driver/bind",
         headers={**HEADERS, **KEY},
         json={**BIND, "max_user_id": LIVE_ID},
     )
-    assert bind.status_code == 501, bind.text
+    assert bind.status_code == 200, bind.text
+    assert bind.json()["binding"]["max_user_id"] == LIVE_ID
 
 
 # --- 3а. Строгая проверка секрета на /s/driver/* ---------------------------
@@ -433,28 +492,81 @@ def test_post_rejects_non_int_max_user_id(env, monkeypatch, route, body, bad):
     assert reply.json()["error"] == "invalid_max_user_id"
 
 
-@pytest.mark.parametrize("route,body", list(POST_ROUTES.items()))
-def test_post_live_gate_boundaries(env, monkeypatch, route, body):
+@pytest.mark.parametrize("route", list(POST_ROUTES))
+def test_post_live_gate_boundaries(env, monkeypatch, route):
     client = _client(env, monkeypatch, v1=True, live=False)
-    blocked = client.post(route, headers={**HEADERS, **KEY}, json={**body, "max_user_id": 899999999999})
+    ids = _seed(client)
+    body = _body_for(route, ids)
+    blocked = client.post(
+        route,
+        headers={**HEADERS, "Idempotency-Key": "key-live-block-0001"},
+        json={**body, "max_user_id": 899999999999},
+    )
     assert blocked.status_code == 403, blocked.text
     assert blocked.json()["error"] == "live_user_blocked"
-    allowed = client.post(route, headers={**HEADERS, **KEY}, json={**body, "max_user_id": 900000000000})
-    assert allowed.status_code == 501, allowed.text
-    assert allowed.json()["error"] == "not_implemented_w3"
+    # consent/documents требуют привязки: синтетический 900000000000 привязываем к водителю.
+    _bind_training(client, ids, max_user_id=900000000000, key="key-live-bind-0001")
+    if route == "/s/driver/documents":
+        # Документы принимаются строго после B03: фиксируем личное согласие.
+        consent = client.post(
+            "/s/driver/consent",
+            headers={**HEADERS, "Idempotency-Key": "key-live-consent-0001"},
+            json={**CONSENT, "driver_id": ids["ip"]["driver_id"], "max_user_id": 900000000000},
+        )
+        assert consent.status_code == 200, consent.text
+    allowed = client.post(
+        route,
+        headers={**HEADERS, "Idempotency-Key": "key-live-allow-0001"},
+        json={**body, "max_user_id": 900000000000},
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["ok"] is True
 
 
-@pytest.mark.parametrize("route,body", list(POST_ROUTES.items()))
-def test_stub_501_carries_message(env, monkeypatch, route, body):
-    """501 — единый формат ошибки: ok=False, error, непустой message."""
+@pytest.mark.parametrize("route", list(POST_ROUTES))
+def test_business_gate_errors_carry_message(env, monkeypatch, route):
+    """409/403 бизнес-гейта — единый формат ошибки: ok=False, error, непустой message."""
     client = _client(env, monkeypatch, v1=True, live=False)
-    reply = client.post(route, headers={**HEADERS, **KEY}, json=body)
-    assert reply.status_code == 501, reply.text
+    ids = _seed(client)
+    body = _body_for(route, ids)
+    if route == "/s/driver/consent":
+        # Согласие уже действует: повтор с другим ключом — 409 b03_already_active.
+        _bind_training(client, ids, key="key-gate-bind-0001")
+        first = client.post(
+            route, headers={**HEADERS, "Idempotency-Key": "key-gate-consent-0001"}, json=body
+        )
+        assert first.status_code == 200, first.text
+        reply = client.post(
+            route, headers={**HEADERS, "Idempotency-Key": "key-gate-consent-0002"}, json=body
+        )
+        assert reply.status_code == 409, reply.text
+        assert reply.json()["error"] == "b03_already_active"
+    elif route == "/s/driver/documents":
+        # Без личного согласия документы не принимаются (B03); привязка обязательна.
+        _bind_training(client, ids, key="key-gate-bind-0002")
+        reply = client.post(
+            route, headers={**HEADERS, "Idempotency-Key": "key-gate-doc-0001"}, json=body
+        )
+        assert reply.status_code == 409, reply.text
+        assert reply.json()["error"] == "b03_consent_required"
+    else:
+        # self_driven на карточке без водителя «сам за рулём» — 409 конфликт состояния.
+        reply = client.post(
+            route,
+            headers={**HEADERS, "Idempotency-Key": "key-gate-bind-0001"},
+            json={
+                "max_user_id": TRAINING_ID,
+                "invite_id": "inv-gate-0001",
+                "role": "carrier",
+                "carrier_id": ids["ooo"]["carrier_id"],
+                "self_driven": True,
+            },
+        )
+        assert reply.status_code == 409, reply.text
+        assert reply.json()["error"] == "self_driven_conflict"
     payload = reply.json()
     assert payload["ok"] is False
-    assert payload["error"] == "not_implemented_w3"
     assert isinstance(payload.get("message"), str) and payload["message"].strip()
-    assert "W3" in payload["message"]
 
 
 @pytest.mark.parametrize("route", list(POST_ROUTES))

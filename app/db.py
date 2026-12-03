@@ -276,6 +276,9 @@ CREATE TABLE IF NOT EXISTS carriers (
     pd_consent_at TEXT NOT NULL DEFAULT '',
     pd_consent_status TEXT NOT NULL DEFAULT 'none',
     pd_consent_revoked_at TEXT,
+    -- N3-2: версия бланка и хеш документа личного согласия (без самих ПДн).
+    pd_consent_version TEXT NOT NULL DEFAULT '',
+    pd_consent_document_sha256 TEXT NOT NULL DEFAULT '',
     ati_absent INTEGER NOT NULL DEFAULT 0,
     signer_is_director INTEGER NOT NULL DEFAULT 1,
     owner_login TEXT NOT NULL DEFAULT '',
@@ -323,6 +326,9 @@ CREATE TABLE IF NOT EXISTS drivers (
     consent_at TEXT NOT NULL DEFAULT '',
     consent_status TEXT NOT NULL DEFAULT 'none',
     consent_revoked_at TEXT,
+    -- N3-2: версия бланка и хеш документа личного согласия (без самих ПДн).
+    consent_version TEXT NOT NULL DEFAULT '',
+    consent_document_sha256 TEXT NOT NULL DEFAULT '',
     user_is_carrier INTEGER NOT NULL DEFAULT 0,
     gps_status TEXT NOT NULL DEFAULT 'off',
     gps_invited_at TEXT NOT NULL DEFAULT '',
@@ -517,6 +523,49 @@ CREATE TABLE IF NOT EXISTS bridge_audit (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bridge_audit_key ON bridge_audit(idempotency_key);
+
+-- N3-2: привязка MAX-пользователя к карточке перевозчика/водителя.
+-- Одна строка = один max_user_id. ПДн здесь нет: только id карточки и роль.
+CREATE TABLE IF NOT EXISTS driver_max_links (
+    max_user_id TEXT PRIMARY KEY,
+    carrier_id INTEGER REFERENCES carriers(id) ON DELETE CASCADE,
+    driver_id INTEGER REFERENCES drivers(id) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT 'driver',
+    self_driven INTEGER NOT NULL DEFAULT 0,
+    invite_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_driver_max_links_carrier ON driver_max_links(carrier_id);
+CREATE INDEX IF NOT EXISTS idx_driver_max_links_driver ON driver_max_links(driver_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_driver_max_links_invite
+    ON driver_max_links(invite_id) WHERE invite_id != '';
+
+-- N3-2: метаданные файла ПДн из /s/driver/documents. Содержимое не передаётся,
+-- поэтому здесь только имя, sha256 и код пункта. file_id ответа = id этой строки.
+CREATE TABLE IF NOT EXISTS driver_document_meta (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    max_user_id TEXT NOT NULL,
+    driver_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    item_status TEXT NOT NULL DEFAULT 'review',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_driver_document_meta_driver
+    ON driver_document_meta(driver_id, code);
+
+-- N3-2: идемпотентность /s/driver/*. Один ключ = один сохранённый ответ.
+-- Повтор с тем же маршрутом и телом — 200 replay, с другим телом — 409.
+CREATE TABLE IF NOT EXISTS driver_idempotency (
+    key TEXT PRIMARY KEY,
+    route TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    status_code INTEGER NOT NULL DEFAULT 200,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -599,6 +648,12 @@ class Database:
             self.conn.execute("ALTER TABLE drivers ADD COLUMN consent_status TEXT NOT NULL DEFAULT 'none'")
         if "consent_revoked_at" not in driver_cols:
             self.conn.execute("ALTER TABLE drivers ADD COLUMN consent_revoked_at TEXT")
+        if "consent_version" not in driver_cols:
+            self.conn.execute("ALTER TABLE drivers ADD COLUMN consent_version TEXT NOT NULL DEFAULT ''")
+        if "consent_document_sha256" not in driver_cols:
+            self.conn.execute(
+                "ALTER TABLE drivers ADD COLUMN consent_document_sha256 TEXT NOT NULL DEFAULT ''"
+            )
         carrier_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(carriers)")}
         if "pd_consent" not in carrier_cols:
             self.conn.execute("ALTER TABLE carriers ADD COLUMN pd_consent INTEGER NOT NULL DEFAULT 0")
@@ -608,6 +663,14 @@ class Database:
             self.conn.execute("ALTER TABLE carriers ADD COLUMN pd_consent_status TEXT NOT NULL DEFAULT 'none'")
         if "pd_consent_revoked_at" not in carrier_cols:
             self.conn.execute("ALTER TABLE carriers ADD COLUMN pd_consent_revoked_at TEXT")
+        if "pd_consent_version" not in carrier_cols:
+            self.conn.execute(
+                "ALTER TABLE carriers ADD COLUMN pd_consent_version TEXT NOT NULL DEFAULT ''"
+            )
+        if "pd_consent_document_sha256" not in carrier_cols:
+            self.conn.execute(
+                "ALTER TABLE carriers ADD COLUMN pd_consent_document_sha256 TEXT NOT NULL DEFAULT ''"
+            )
         if "ati_absent" not in carrier_cols:
             self.conn.execute("ALTER TABLE carriers ADD COLUMN ati_absent INTEGER NOT NULL DEFAULT 0")
         if "signer_is_director" not in carrier_cols:
