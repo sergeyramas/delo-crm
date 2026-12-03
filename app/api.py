@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
@@ -500,3 +501,187 @@ async def negotiations_add(request: Request, key: str):
         package = open_package(conn, key)
         item = add_negotiation(conn, package["id"], payload.get("text") or "", payload.get("author") or "", now_iso())
     return item
+
+@router.post("/s/checklists/c1-training")
+async def checklist_c1_training(request: Request):
+    from app.checklist import c1_training_enabled, seed_c1_training
+    from app.domain import now_iso
+
+    payload = await _json(request)
+    if not c1_training_enabled():
+        raise ApiError(404, "Учебный сид выключен.")
+    with request.app.state.db.tx() as conn:
+        ids = seed_c1_training(conn, now_iso())
+    return {"ok": True, "ids": ids}
+
+
+@router.get("/s/carriers/{carrier_id}/checklist")
+def checklist_get(request: Request, carrier_id: int, vehicle_id: int | None = None, driver_id: int | None = None):
+    from app.checklist import card_view
+
+    require_secret(request)
+    with request.app.state.db.tx() as conn:
+        return card_view(conn, carrier_id, vehicle_id=vehicle_id, driver_id=driver_id)
+
+
+@router.post("/s/carriers/{carrier_id}/checklist/consent")
+async def checklist_consent(request: Request, carrier_id: int):
+    from app.checklist import set_pd_consent
+    from app.domain import now_iso
+
+    payload = await _json(request)
+    with request.app.state.db.tx() as conn:
+        return set_pd_consent(conn, carrier_id, payload, now_iso())
+
+
+@router.post("/s/carriers/{carrier_id}/checklist/ati-absent")
+async def checklist_ati_absent(request: Request, carrier_id: int):
+    # Сервисный шлюз никогда не ставит «кода ATI нет», actor в JSON не решает.
+    # Секрет проверяет _json(): без него 401, с секретом 403.
+    await _json(request)
+    raise ApiError(403, "Отметка «кода ATI нет» ставится только человеком через авторизованный маршрут.")
+
+
+@router.post("/s/carriers/{carrier_id}/checklist/items/{code}/file")
+async def checklist_upload(request: Request, carrier_id: int, code: str, vehicle_id: int | None = None, driver_id: int | None = None):
+    from app.checklist import upload_item_file
+    from app.domain import now_iso
+    from app.scans import MAX_SCAN
+
+    require_secret(request)
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or not getattr(upload, "filename", ""):
+        raise ApiError(422, "Пустой файл.")
+    blob = await upload.read()
+    if len(blob) > MAX_SCAN:
+        raise ApiError(413, "Файл больше 12 МБ.")
+    vehicle = form.get("vehicle_id") or vehicle_id
+    driver = form.get("driver_id") or driver_id
+    with request.app.state.db.tx() as conn:
+        return upload_item_file(
+            conn,
+            request.app.state.db.data_dir,
+            carrier_id,
+            code,
+            getattr(upload, "filename", "") or "",
+            blob,
+            vehicle_id=int(vehicle) if vehicle else None,
+            driver_id=int(driver) if driver else None,
+            moment=now_iso(),
+        )
+
+
+@router.patch("/s/carriers/{carrier_id}/checklist/items/{item_id}")
+async def checklist_patch(request: Request, carrier_id: int, item_id: int):
+    from app.checklist import service_patch_item
+    from app.domain import now_iso
+
+    # Шлюз только received/review. green/rejected — всегда 403 (ручные статусы только в /api/...).
+    payload = await _json(request)
+    with request.app.state.db.tx() as conn:
+        return service_patch_item(conn, carrier_id, item_id, payload, moment=now_iso())
+
+
+_MANUAL_DENIED = "Ручные действия доступны только диспетчеру и админу."
+
+
+def _origin_of(value: str) -> str:
+    """scheme://host[:port] из Origin/Referer. Пусто, если разобрать нельзя (в том числе Origin: null)."""
+    try:
+        parts = urlsplit((value or "").strip())
+    except ValueError:
+        return ""
+    if not parts.scheme or not parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def _require_json_csrf(request: Request) -> None:
+    """Защита человеческих мутирующих /api/carriers/* от межсайтовых запросов.
+
+    Basic-логин браузер подставляет сам, поэтому нужен признак, что запрос
+    сделан скриптом нашего же сайта, а не чужой HTML-формой:
+    1) Content-Type: application/json (простая форма такого не шлёт);
+    2) Origin (или Referer, если Origin нет) должен совпадать с хостом запроса;
+    3) Sec-Fetch-Site: cross-site запрещён;
+    4) если есть cookie delo_csrf и заголовок X-CSRF-Token — они должны совпадать.
+    API-клиент без Origin с Basic и JSON проходит без лишних заголовков.
+    """
+    media_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        raise ApiError(415, "Нужен Content-Type: application/json.")
+    if request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
+        raise ApiError(403, "Запрос с другого сайта запрещён.")
+    origin_raw = request.headers.get("origin")
+    if origin_raw is None:
+        referer = request.headers.get("referer")
+        origin_raw = referer if referer else None
+    if origin_raw is not None:
+        origin = _origin_of(origin_raw)
+        # Только схема самого запроса и его Host. X-Forwarded-Proto от клиента не доверяем.
+        host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+        expected = f"{request.url.scheme.lower()}://{host}" if host else ""
+        if not origin or not expected or origin != expected:
+            raise ApiError(403, "Недопустимый Origin.")
+    cookie = request.cookies.get("delo_csrf")
+    header_token = request.headers.get("x-csrf-token")
+    if cookie and header_token is not None and not _eq(header_token, cookie):
+        raise ApiError(403, "Недопустимый CSRF-токен.")
+
+
+def require_human_user(request: Request, *, manual: bool = False) -> dict:
+    """Единственная точка определения человека: вход через app/auth.py (Basic).
+
+    Секрет шлюза его не заменяет. Нет пользователя и нет секрета — 401. Есть валидный
+    X-Inbound-Secret, но нет человека — 403. manual=True: только admin или dispatcher.
+    """
+    from app.auth import authenticate
+    from app.checklist import HUMAN_ROLES
+
+    user = getattr(request.state, "user", None)
+    if not user:
+        header = request.headers.get("authorization", "")
+        if header:
+            user = authenticate(request.app.state.db, request.app.state.settings, header)
+    if not user:
+        if inbound_ok(request):
+            raise ApiError(403, "Секрет шлюза не заменяет вход человека.")
+        raise ApiError(401, "Нужен вход.")
+    if manual and (user.get("role_code") or "").strip().lower() not in HUMAN_ROLES:
+        raise ApiError(403, _MANUAL_DENIED)
+    return user
+
+
+@router.get("/api/carriers/{carrier_id}/checklist")
+def human_checklist_get(request: Request, carrier_id: int, vehicle_id: int | None = None, driver_id: int | None = None):
+    from app.checklist import card_view
+
+    require_human_user(request)
+    with request.app.state.db.tx() as conn:
+        return card_view(conn, carrier_id, vehicle_id=vehicle_id, driver_id=driver_id)
+
+
+@router.patch("/api/carriers/{carrier_id}/checklist/items/{item_id}")
+async def human_checklist_patch(request: Request, carrier_id: int, item_id: int):
+    from app.checklist import patch_item
+    from app.domain import now_iso
+
+    user = require_human_user(request, manual=True)
+    _require_json_csrf(request)
+    payload = _json_object(await request.body())
+    with request.app.state.db.tx() as conn:
+        # actor из JSON игнорируется: актор строится из user.
+        return patch_item(conn, carrier_id, item_id, payload, request_user=user, moment=now_iso())
+
+
+@router.post("/api/carriers/{carrier_id}/checklist/ati-absent")
+async def human_checklist_ati_absent(request: Request, carrier_id: int):
+    from app.checklist import set_ati_absent
+    from app.domain import now_iso
+
+    user = require_human_user(request, manual=True)
+    _require_json_csrf(request)
+    payload = _json_object(await request.body())
+    with request.app.state.db.tx() as conn:
+        return set_ati_absent(conn, carrier_id, payload, request_user=user, moment=now_iso())

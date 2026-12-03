@@ -392,6 +392,13 @@ def _load_carrier(conn, carrier_id: int) -> dict:
     return dict(row)
 
 
+
+def _sync_checklist(conn, carrier_id: int, moment: str) -> None:
+    from app.checklist import after_fleet_change
+
+    after_fleet_change(conn, carrier_id, moment)
+
+
 def create_carrier(conn, payload: dict, moment: str) -> dict:
     values = _carrier_values(payload, partial=False)
     cur = conn.execute(
@@ -403,7 +410,9 @@ def create_carrier(conn, payload: dict, moment: str) -> dict:
             values["max_contact"], values["tg_contact"], values["wa_contact"], values["note"], moment, moment,
         ),
     )
-    return carrier_detail(conn, int(cur.lastrowid))
+    carrier_id = int(cur.lastrowid)
+    _sync_checklist(conn, carrier_id, moment)
+    return carrier_detail(conn, carrier_id)
 
 
 def update_carrier(conn, carrier_id: int, payload: dict, moment: str) -> dict:
@@ -411,12 +420,14 @@ def update_carrier(conn, carrier_id: int, payload: dict, moment: str) -> dict:
     values = _carrier_values(payload, partial=True)
     _finish_carrier_rules(values, current)
     if not values:
+        _sync_checklist(conn, carrier_id, moment)
         return carrier_detail(conn, carrier_id)
     sets = ", ".join(f"{key} = ?" for key in values)
     conn.execute(
         f"UPDATE carriers SET {sets}, updated_at = ? WHERE id = ?",
         (*values.values(), moment, carrier_id),
     )
+    _sync_checklist(conn, carrier_id, moment)
     return carrier_detail(conn, carrier_id)
 
 
@@ -489,6 +500,7 @@ def create_vehicle(conn, carrier_id: int, payload: dict, moment: str) -> dict:
         ),
     )
     conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+    _sync_checklist(conn, carrier_id, moment)
     return _vehicle_public(conn, int(cur.lastrowid))
 
 
@@ -501,6 +513,7 @@ def update_vehicle(conn, carrier_id: int, vehicle_id: int, payload: dict, moment
         (*values.values(), moment, vehicle_id),
     )
     conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+    _sync_checklist(conn, carrier_id, moment)
     return _vehicle_public(conn, vehicle_id)
 
 
@@ -565,6 +578,7 @@ def create_driver(conn, carrier_id: int, payload: dict, moment: str) -> dict:
         ),
     )
     conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+    _sync_checklist(conn, carrier_id, moment)
     return _driver_public(conn, int(cur.lastrowid))
 
 
@@ -582,6 +596,7 @@ def update_driver(conn, carrier_id: int, driver_id: int, payload: dict, moment: 
         (*values.values(), moment, driver_id),
     )
     conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+    _sync_checklist(conn, carrier_id, moment)
     return _driver_public(conn, driver_id)
 
 

@@ -1,0 +1,144 @@
+{
+  "name": "ИП Тестов Тест Тестович",
+  "kind": "ip",
+  "self_driven": false,
+  "pd_consent": false,
+  "ati_absent": false,
+  "counter": {
+    "x": 0,
+    "n": 12,
+    "label": "0 из 12"
+  },
+  "items": [
+    {
+      "code": "C-IP-ID",
+      "title": "Паспорт (разворот с фото и прописка), ИНН, ОГРНИП",
+      "owner_type": "carrier",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "C-IP-TAX",
+      "title": "Система налогообложения (УСН, ОСНО)",
+      "owner_type": "carrier",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "C-IP-BANK",
+      "title": "Банковские реквизиты: расчётный счёт, БИК, банк",
+      "owner_type": "carrier",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "C-CONTACT",
+      "title": "Телефон и e-mail",
+      "owner_type": "carrier",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "C-ATI",
+      "title": "Код в ATI.SU (или отметка, что кода нет)",
+      "owner_type": "carrier",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "M-STS",
+      "title": "СТС, обе стороны; ПТС при необходимости",
+      "owner_type": "vehicle",
+      "required": true,
+      "status": "review",
+      "source": "upload",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "M-OSAGO",
+      "title": "Полис ОСАГО",
+      "owner_type": "vehicle",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "M-USE",
+      "title": "Договор аренды, ссуды или доверенность, если собственник авто не перевозчик",
+      "owner_type": "vehicle",
+      "required": false,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "V-PASSPORT",
+      "title": "Паспорт водителя (разворот с фото и прописка), обе стороны",
+      "owner_type": "driver",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "V-LICENSE",
+      "title": "Водительское удостоверение, обе стороны",
+      "owner_type": "driver",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "V-PHONE",
+      "title": "Телефон водителя",
+      "owner_type": "driver",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "V-CONSENT",
+      "title": "Подписанное согласие на обработку персональных данных",
+      "owner_type": "driver",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    },
+    {
+      "code": "V-RIGHT",
+      "title": "Основание управления ТС (трудовой, ГПХ или доверенность)",
+      "owner_type": "driver",
+      "required": true,
+      "status": "empty",
+      "source": "",
+      "reviewed_by": "",
+      "note": ""
+    }
+  ]
+}

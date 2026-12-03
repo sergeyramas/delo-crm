@@ -22,6 +22,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("MESSENGER_MAX_TOKEN", raising=False)
     monkeypatch.delenv("DELO_USER_SERGEY_PASSWORD", raising=False)
     monkeypatch.delenv("DELO_USER_ANDREY_PASSWORD", raising=False)
+    monkeypatch.delenv("C1_TRAINING_ENABLED", raising=False)
 
 
 @pytest.fixture()
