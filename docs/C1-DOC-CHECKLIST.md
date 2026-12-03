@@ -25,6 +25,7 @@
 - `GET /s/carriers/{id}/checklist` — пункты, счётчик и флаги `pd_consent`, `ati_absent` (секрет шлюза).
 - `POST /s/carriers/{id}/checklist/consent` — учебный флаг согласия.
 - `POST /s/carriers/{id}/checklist/items/{code}/file` — загрузить учебный PNG/JPG/PDF (без зелёной галочки).
+- `GET /s/carriers/{id}/checklist/items/{item_id}/file` — отдать файл пункта этого перевозчика; путь только из записи пункта и `fleet_files`, вне каталога `files` — **404**.
 - `PATCH /s/carriers/{id}/checklist/items/{item_id}` — шлюз ставит только `received`/`review`; `green`/`rejected` — **403**.
 - `POST /s/carriers/{id}/checklist/ati-absent` — всегда **403**.
 - `GET /api/carriers/{id}/checklist` — карточка для вошедшего человека.
@@ -37,6 +38,8 @@
 .venv/bin/pytest -q tests/test_checklist_c1.py
 .venv/bin/pytest -q
 ```
+
+`GET /s/carriers/{id}/checklist/items/{item_id}/file` ищет файл только по записи пункта этого перевозчика: `checklist_items.file_id` → `fleet_files.stored_name`, без пути из запроса. После `Path.resolve()` путь обязан лежать внутри `DATA_DIR/files`, иначе **404** (как и чужой пункт, пункт без файла, отсутствующая строка или файл на диске). Для картинок и PDF ответ `inline`, для остального — `attachment`; имя безопасное: код пункта и расширение из белого списка (`V-LICENSE.png`), `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`. Статусы пунктов этот маршрут не меняет.
 
 Учебные снимки карточек: `tests/fixtures/c1-card-0-of-n.json` (после загрузки СТС, ещё без зелёных) и `tests/fixtures/c1-card-3-of-n.json` (три зелёных пункта после ручной галочки). В фикстурах только учебные ФИО и статусы, без реальных ПДн.
 

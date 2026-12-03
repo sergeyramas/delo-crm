@@ -573,6 +573,30 @@ async def checklist_upload(request: Request, carrier_id: int, code: str, vehicle
         )
 
 
+@router.get("/s/carriers/{carrier_id}/checklist/items/{item_id}/file")
+def checklist_item_file_get(request: Request, carrier_id: int, item_id: int):
+    from app.checklist import open_item_file
+
+    require_secret(request)
+    with request.app.state.db.tx() as conn:
+        path, name, media, inline = open_item_file(
+            conn,
+            request.app.state.db.data_dir,
+            carrier_id,
+            item_id,
+        )
+    return FileResponse(
+        path,
+        media_type=media,
+        filename=name,
+        content_disposition_type="inline" if inline else "attachment",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
 @router.patch("/s/carriers/{carrier_id}/checklist/items/{item_id}")
 async def checklist_patch(request: Request, carrier_id: int, item_id: int):
     from app.checklist import service_patch_item

@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from pathlib import Path
 
 from app.domain import now_iso
 from app.logic import ApiError, clean
-from app.scans import display_name, sniff
+from app.scans import display_name, resolve_under_files, sniff
 
 STATUSES = ("empty", "received", "review", "green", "rejected")
 SYSTEM_STATUSES = frozenset({"received", "review"})
@@ -644,6 +645,55 @@ def upload_item_file(
     carrier_view = card_view(conn, carrier_id, vehicle_id=vehicle_id, driver_id=driver_id, moment=moment)
     carrier_view["item"] = _public_item(updated)
     return carrier_view
+
+
+_FILE_EXT_TYPES = {"png": "image/png", "jpg": "image/jpeg", "pdf": "application/pdf"}
+_FILE_CONTENT_EXT = {"image/png": "png", "image/jpeg": "jpg", "application/pdf": "pdf"}
+
+
+def _file_extension(row: dict) -> str:
+    suffix = Path(str(row.get("stored_name") or "")).suffix.lower().lstrip(".")
+    if suffix == "jpeg":
+        suffix = "jpg"
+    if suffix in _FILE_EXT_TYPES:
+        return suffix
+    content_type = str(row.get("content_type") or "").split(";", 1)[0].strip().lower()
+    ext = _FILE_CONTENT_EXT.get(content_type, "")
+    if ext:
+        return ext
+    return "bin"
+
+
+def _safe_file_stem(code: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9-]+", "-", code or "").strip("-")
+    return stem or "file"
+
+
+def open_item_file(conn, data_dir: Path, carrier_id: int, item_id: int) -> tuple[Path, str, str, bool]:
+    """Резолвит файл только через пункт чек-листа этого перевозчика.
+
+    Возвращает путь, безопасное имя для ответа, media type и признак inline.
+    Чужой пункт, отсутствующий file_id/строка fleet_files и выход за корень — 404.
+    """
+    item = _item_row(conn, item_id)
+    if _carrier_id_for_item(conn, item) != carrier_id:
+        raise ApiError(404, "Файл не найден.")
+    file_id = item.get("file_id")
+    if not file_id:
+        raise ApiError(404, "Файл не найден.")
+    row = _row(
+        conn,
+        "SELECT stored_name, content_type FROM fleet_files WHERE id = ?",
+        (int(file_id),),
+    )
+    if row is None:
+        raise ApiError(404, "Файл не найден.")
+    path = resolve_under_files(data_dir, row["stored_name"])
+    ext = _file_extension(row)
+    media_type = _FILE_EXT_TYPES.get(ext, "application/octet-stream")
+    filename = f"{_safe_file_stem(item['code'])}.{ext}"
+    inline = ext in {"png", "jpg", "pdf"}
+    return path, filename, media_type, inline
 
 
 def patch_item(
