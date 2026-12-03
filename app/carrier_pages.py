@@ -12,7 +12,7 @@ from app.carriers import (
     build_for,
     carrier_detail,
     create_carrier,
-    create_driver,
+    create_or_get_driver,
     create_vehicle,
     list_clients,
     list_drivers,
@@ -279,12 +279,15 @@ async def page_driver_new_save(request: Request):
         license_name, license_blob = await _maybe_file(form, "license")
         moment = now_iso()
         with request.app.state.db.tx() as conn:
-            saved = create_driver(conn, carrier_id, _driver_payload(form), moment)
-            _store_driver_scans(
-                conn, request.app.state.db.data_dir, carrier_id, saved["id"],
-                passport_name, passport, license_name, license_blob, moment,
-            )
-            target = _after(conn, form, "driver", saved["id"], carrier_id, moment)
+            saved, created = create_or_get_driver(conn, carrier_id, _driver_payload(form), moment)
+            if created:
+                _store_driver_scans(
+                    conn, request.app.state.db.data_dir, carrier_id, saved["id"],
+                    passport_name, passport, license_name, license_blob, moment,
+                )
+                target = _after(conn, form, "driver", saved["id"], carrier_id, moment)
+            else:
+                target = f"/carriers/{carrier_id}/drivers/{saved['id']}?note=saved"
     except ApiError as exc:
         return _fail(exc, back, "fields")
     return _redirect(target)
@@ -528,11 +531,12 @@ async def page_driver_create(request: Request, carrier_id: int):
         license_name, license_blob = await _maybe_file(form, "license")
         moment = now_iso()
         with request.app.state.db.tx() as conn:
-            saved = create_driver(conn, carrier_id, _driver_payload(form), moment)
-            _store_driver_scans(
-                conn, request.app.state.db.data_dir, carrier_id, saved["id"],
-                passport_name, passport, license_name, license_blob, moment,
-            )
+            saved, created = create_or_get_driver(conn, carrier_id, _driver_payload(form), moment)
+            if created:
+                _store_driver_scans(
+                    conn, request.app.state.db.data_dir, carrier_id, saved["id"],
+                    passport_name, passport, license_name, license_blob, moment,
+                )
     except ApiError as exc:
         return _fail(exc, back, "fields")
     return _redirect(f"/carriers/{carrier_id}/drivers/{saved['id']}?note=saved")

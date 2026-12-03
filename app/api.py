@@ -7,7 +7,7 @@ import json
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.logic import ApiError, apply_patch, create_inbound, detail, list_packages
 
@@ -371,12 +371,13 @@ def drivers_list(request: Request, carrier_id: int):
 
 @router.post("/s/carriers/{carrier_id}/drivers")
 async def drivers_create(request: Request, carrier_id: int):
-    from app.carriers import create_driver
+    from app.carriers import create_or_get_driver
     from app.domain import now_iso
 
     payload = await _json(request)
     with request.app.state.db.tx() as conn:
-        return create_driver(conn, carrier_id, payload, now_iso())
+        driver, created = create_or_get_driver(conn, carrier_id, payload, now_iso())
+    return JSONResponse(content=driver, status_code=201 if created else 200)
 
 
 @router.patch("/s/carriers/{carrier_id}/drivers/{driver_id}")
@@ -570,6 +571,30 @@ async def checklist_upload(request: Request, carrier_id: int, code: str, vehicle
             driver_id=int(driver) if driver else None,
             moment=now_iso(),
         )
+
+
+@router.get("/s/carriers/{carrier_id}/checklist/items/{item_id}/file")
+def checklist_item_file_get(request: Request, carrier_id: int, item_id: int):
+    from app.checklist import open_item_file
+
+    require_secret(request)
+    with request.app.state.db.tx() as conn:
+        path, name, media, inline = open_item_file(
+            conn,
+            request.app.state.db.data_dir,
+            carrier_id,
+            item_id,
+        )
+    return FileResponse(
+        path,
+        media_type=media,
+        filename=name,
+        content_disposition_type="inline" if inline else "attachment",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.patch("/s/carriers/{carrier_id}/checklist/items/{item_id}")
