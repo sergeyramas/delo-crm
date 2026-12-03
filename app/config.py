@@ -44,6 +44,12 @@ class Settings:
     driver_api_v1_enabled: bool = False
     # Живые max_user_id (< 900000000000) запрещены, пока флаг не включён явно.
     driver_api_live_users_enabled: bool = False
+    # N3-6: планировщик напоминаний/эскалации. Выключен по умолчанию: тик ничего
+    # не отправляет и фоновых потоков не запускает. Только точное значение "1".
+    reminders_enabled: bool = False
+    # Живые получатели (is_training=False или max_user_id < 900000000000).
+    # 0 — только синтетические учебные адресаты. Только точное значение "1".
+    reminders_live_users_enabled: bool = False
 
     def __repr__(self) -> str:
         return (
@@ -91,4 +97,6 @@ class Settings:
             messenger_max_token=os.environ.get("MESSENGER_MAX_TOKEN", ""),
             driver_api_v1_enabled=_strict_flag("DRIVER_API_V1_ENABLED"),
             driver_api_live_users_enabled=_strict_flag("DRIVER_API_LIVE_USERS_ENABLED"),
+            reminders_enabled=_strict_flag("REMINDERS_ENABLED"),
+            reminders_live_users_enabled=_strict_flag("REMINDERS_LIVE_USERS_ENABLED"),
         )
