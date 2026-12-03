@@ -103,61 +103,28 @@ def is_human_actor(actor: dict | None) -> bool:
     return True
 
 
-def _authenticated_user(request) -> dict | None:
-    """Человек только из серверного входа Д21 (HTTP Basic → таблица users), не из тела запроса."""
-    if request is None:
+def actor_from_user(request_user: dict | None) -> dict | None:
+    """Актор строится только из проверенного пользователя (app/auth.py).
+
+    id — это users.id из аутентификации, не логин и не поле из JSON.
+    JSON-тело запроса сюда не попадает и права повысить не может.
+    """
+    if not isinstance(request_user, dict):
         return None
-    user = getattr(getattr(request, "state", None), "user", None)
-    if user and user.get("id") not in (None, ""):
-        return user
-    header = ""
-    if getattr(request, "headers", None) is not None:
-        header = request.headers.get("authorization", "") or ""
-    if not header:
+    user_id = request_user.get("id")
+    login = clean(request_user.get("login"), 80)
+    role = clean(request_user.get("role_code"), 40).lower()
+    if user_id in (None, "") or not login or not role:
         return None
-    from app.auth import authenticate
-
-    settings = getattr(getattr(request, "app", None), "state", None)
-    db = getattr(settings, "db", None) if settings else None
-    app_settings = getattr(settings, "settings", None) if settings else None
-    if db is None or app_settings is None:
-        return None
-    user = authenticate(db, app_settings, header)
-    if user and user.get("id") not in (None, ""):
-        return user
-    return None
+    return {"kind": "human", "id": str(user_id), "role": role, "login": login}
 
 
-def _reject_body_mismatch(payload: dict | None, actor: dict) -> None:
-    """kind/role/id из тела не являются источником истины; при расхождении с входом — 403."""
-    raw = payload.get("actor") if isinstance(payload, dict) else None
-    if not isinstance(raw, dict):
-        return
-    body_kind = clean(raw.get("kind"), 40).lower()
-    body_role = clean(raw.get("role") or raw.get("role_code"), 40).lower()
-    body_id = clean(raw.get("id") or raw.get("login"), 80)
-    if body_kind and body_kind != actor["kind"]:
-        raise ApiError(403, "Актёр в запросе не совпадает с аутентификацией.")
-    if body_role and body_role != actor["role"]:
-        raise ApiError(403, "Актёр в запросе не совпадает с аутентификацией.")
-    allowed_ids = {actor.get("id") or "", actor.get("login") or ""}
-    if body_id and body_id not in allowed_ids:
-        raise ApiError(403, "Актёр в запросе не совпадает с аутентификацией.")
+def parse_actor(raw, request_user: dict | None = None) -> dict | None:
+    """Оставлена ради импортов. `raw` из JSON полностью игнорируется (kind/role/id тела не читаются).
 
-
-def actor_from_request(request, payload: dict | None = None) -> dict:
-    """Актёр и роль только из аутентификации. Секрет шлюза даёт kind=bot/script."""
-    user = _authenticated_user(request)
-    if user is not None:
-        actor = {
-            "kind": "human",
-            "id": str(user["id"]),
-            "role": clean(user.get("role_code") or user.get("role"), 40).lower(),
-            "login": clean(user.get("login"), 80),
-        }
-        _reject_body_mismatch(payload, actor)
-        return actor
-    return {"kind": "bot", "id": "gateway", "role": "", "login": ""}
+    Берётся только request_user из серверной аутентификации.
+    """
+    return actor_from_user(request_user)
 
 
 def _row(conn, sql: str, args: tuple = ()):
@@ -403,11 +370,11 @@ def _as_flag(value) -> int:
     return 1 if str(value).strip().lower() in {"1", "true", "yes", "on"} else 0
 
 
-def set_ati_absent(conn, carrier_id: int, payload: dict, request=None, request_user: dict | None = None, moment: str | None = None) -> dict:
+def set_ati_absent(conn, carrier_id: int, payload: dict, request_user: dict | None = None, moment: str | None = None) -> dict:
     """Человек отмечает, что кода ATI.SU нет. Пункт C-ATI становится green с заметкой «кода ATI нет»."""
     moment = moment or now_iso()
     _load_carrier(conn, carrier_id)
-    actor = actor_from_request(request, payload)
+    actor = actor_from_user(request_user)
     if not is_human_actor(actor):
         raise ApiError(403, "Отметку «кода ATI нет» ставит только человек.")
     if "ati_absent" not in payload or payload.get("ati_absent") in (None, ""):
@@ -684,19 +651,25 @@ def patch_item(
     carrier_id: int,
     item_id: int,
     payload: dict,
-    request=None,
     request_user: dict | None = None,
     moment: str | None = None,
 ) -> dict:
+    """Человеческий путь: green / rejected. Актор только из request_user, payload['actor'] игнорируется."""
     moment = moment or now_iso()
     item = _item_row(conn, item_id)
     if _carrier_id_for_item(conn, item) != carrier_id:
-        raise ApiError(404, "Пункт чек-листа не найден у этого перевозчика.")
+        raise ApiError(403, "Пункт чек-листа принадлежит другому перевозчику.")
     status = clean(payload.get("status"), 20).lower()
     if status not in HUMAN_STATUSES:
         raise ApiError(422, "Человек ставит только green или rejected.")
-    actor = actor_from_request(request, payload)
+    actor = actor_from_user(request_user)
+    if not is_human_actor(actor):
+        raise ApiError(403, "Зелёную галочку и отклонение ставит только человек.")
     updated = apply_human_status(conn, item_id, status, actor, moment=moment, note=payload.get("note") or "")
+    return _item_view(conn, carrier_id, item, updated, payload, moment)
+
+
+def _item_view(conn, carrier_id: int, item: dict, updated: dict, payload: dict, moment: str) -> dict:
     vehicle_id = item["owner_id"] if item["owner_type"] == "vehicle" else payload.get("vehicle_id")
     driver_id = item["owner_id"] if item["owner_type"] == "driver" else payload.get("driver_id")
     view = card_view(
@@ -708,6 +681,32 @@ def patch_item(
     )
     view["item"] = _public_item(updated)
     return view
+
+
+def service_patch_item(conn, carrier_id: int, item_id: int, payload: dict, moment: str | None = None) -> dict:
+    """Сервисный шлюз /s/*: только received / review. green и rejected — всегда 403,
+    что бы ни лежало в payload['actor']."""
+    status = clean(payload.get("status"), 20).lower()
+    if status in HUMAN_STATUSES:
+        raise ApiError(
+            403,
+            "Ручные статусы green и rejected ставятся только человеком через авторизованный маршрут /api/...",
+        )
+    if status not in SYSTEM_STATUSES:
+        raise ApiError(422, "Сервис ставит только received или review.")
+    moment = moment or now_iso()
+    item = _item_row(conn, item_id)
+    if _carrier_id_for_item(conn, item) != carrier_id:
+        raise ApiError(403, "Пункт чек-листа принадлежит другому перевозчику.")
+    updated = apply_system_status(
+        conn,
+        item_id,
+        status,
+        moment=moment,
+        source=clean(payload.get("source"), 40) or "service",
+        note=payload.get("note") or "",
+    )
+    return _item_view(conn, carrier_id, item, updated, payload, moment)
 
 
 def _insert_training_carrier(conn, values: dict, moment: str) -> int:
