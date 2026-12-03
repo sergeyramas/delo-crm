@@ -62,13 +62,6 @@ def create_app() -> FastAPI:
         request.state.csrf = token
         request.state.user = None
         path = request.url.path
-        # Человека узнаём по HTTP Basic (таблица users), в том числе на /s/*,
-        # но на шлюзе вход не обязателен: без заголовка это бот с секретом.
-        header = request.headers.get("authorization", "")
-        if header:
-            identified = authenticate(db, settings, header)
-            if identified:
-                request.state.user = identified
         # /api/* — тот же вход, что у экранов, либо секрет шлюза (воркер на 127.0.0.1).
         if path.startswith("/api/"):
             if not inbound_ok(request):

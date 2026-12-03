@@ -17,16 +17,19 @@
 
 ## API
 
-Все пути требуют секрет шлюза `X-Inbound-Secret`, как остальные `/s/*`.
+Маршруты `/s/*` требуют секрет шлюза `X-Inbound-Secret`. Секрет даёт только бота/скрипт: `green`, `rejected` и «кода ATI нет» на `/s/*` всегда **403**, даже с `kind=human` в теле и даже с верным Basic.
 
-Зелёную галочку, отклонение и отметку «кода ATI нет» ставит только человек, вошедший в Д21 (HTTP Basic, учётка из таблицы `users`, роль `dispatcher` или `admin`). Актёр и роль берутся из этой аутентификации, не из тела запроса: `kind`/`role`/`id` в JSON игнорируются, а при расхождении с входом приходит **403**. Один секрет шлюза даёт только `kind=bot/script` и для этих действий отвечает **403**, даже если в теле написано `kind=human`. В журнал (`reviewed_by`) пишется `users.id` вошедшего.
+Зелёную галочку, отклонение и отметку «кода ATI нет» ставит только человек, вошедший в Д21 (HTTP Basic, таблица `users`, роль `dispatcher` или `admin`), через `/api/carriers/{id}/checklist*`. Единственная точка определения человека — `require_human_user(request, manual=True)` в `app/api.py`: нет входа и нет секрета — **401**; секрет без человека — **403**; роль `operator` — **403**. Запись защищена CSRF: `Content-Type: application/json`, свой Origin, без `Sec-Fetch-Site: cross-site`, совпадение `delo_csrf` и `X-CSRF-Token`. Актёр и роль берутся из аутентификации (`actor_from_user`), `parse_actor` JSON не читает; `kind`/`role`/`id` в теле игнорируются. В журнал (`reviewed_by`) пишется `users.id` вошедшего.
 
-- `POST /s/checklists/c1-training` — создать учебные карточки (повтор не плодит дубли). Дополнительно нужен флаг окружения `C1_TRAINING_ENABLED=1` (только точное значение `1`; `true`/`yes`/`on` не включают). По умолчанию выключен. Если флаг выключен, ответ **404** «Учебный сид выключен.» — даже при верном секрете шлюза, чтобы на проде засев не прошёл.
-- `GET /s/carriers/{id}/checklist` — пункты, счётчик и флаги `pd_consent`, `ati_absent`.
+- `POST /s/checklists/c1-training` — создать учебные карточки (повтор не плодит дубли). Нужен флаг `C1_TRAINING_ENABLED=1` (только точное значение `1`). По умолчанию выключен, ответ **404** «Учебный сид выключен.» даже с секретом шлюза.
+- `GET /s/carriers/{id}/checklist` — пункты, счётчик и флаги `pd_consent`, `ati_absent` (секрет шлюза).
 - `POST /s/carriers/{id}/checklist/consent` — учебный флаг согласия.
-- `POST /s/carriers/{id}/checklist/ati-absent` — отметка «кода ATI нет»: `{ "ati_absent": true }`. Нужна авторизация человека (Basic). Бот с одним секретом шлюза получает **403**. `{ "ati_absent": false }` снимает отметку.
-- `POST /s/carriers/{id}/checklist/items/{code}/file` — загрузить учебный PNG/JPG/PDF (секрет шлюза, без зелёной галочки).
-- `PATCH /s/carriers/{id}/checklist/items/{item_id}` — `{ "status": "green"|"rejected", "note": "..." }` при авторизации человека.
+- `POST /s/carriers/{id}/checklist/items/{code}/file` — загрузить учебный PNG/JPG/PDF (без зелёной галочки).
+- `PATCH /s/carriers/{id}/checklist/items/{item_id}` — шлюз ставит только `received`/`review`; `green`/`rejected` — **403**.
+- `POST /s/carriers/{id}/checklist/ati-absent` — всегда **403**.
+- `GET /api/carriers/{id}/checklist` — карточка для вошедшего человека.
+- `PATCH /api/carriers/{id}/checklist/items/{item_id}` — `{ "status": "green"|"rejected", "note": "..." }`.
+- `POST /api/carriers/{id}/checklist/ati-absent` — `{ "ati_absent": true|false }`.
 
 ## Тесты
 

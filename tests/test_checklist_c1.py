@@ -13,6 +13,7 @@ from app.checklist import (
     seed_c1_training,
 )
 import pytest
+from fastapi.testclient import TestClient
 
 from app.logic import ApiError
 from tests.conftest import SECRET
@@ -98,31 +99,33 @@ def _upload(client, carrier_id, code, filename="УЧЕБНОЕ.png", driver_id=N
 
 
 def _patch(client, carrier_id, item_id, status, actor=None, note="", auth=DISP_AUTH):
+    """auth задан — человек: /api/* и Basic, без секрета шлюза. auth=None — бот: /s/* с секретом."""
     payload = {"status": status}
     if actor is not None:
         payload["actor"] = actor
     if note:
         payload["note"] = note
-    kwargs = {"headers": HEADERS, "json": payload}
     if auth:
-        kwargs["auth"] = auth
-    return client.patch(
-        f"/s/carriers/{carrier_id}/checklist/items/{item_id}",
-        **kwargs,
-    )
+        return client.patch(f"/api/carriers/{carrier_id}/checklist/items/{item_id}", auth=auth, json=payload)
+    return client.patch(f"/s/carriers/{carrier_id}/checklist/items/{item_id}", headers=HEADERS, json=payload)
 
 
 def _ati_absent(client, carrier_id, flag, actor=None, auth=DISP_AUTH):
     payload = {"ati_absent": flag}
     if actor is not None:
         payload["actor"] = actor
-    kwargs = {"headers": HEADERS, "json": payload}
     if auth:
-        kwargs["auth"] = auth
-    return client.post(
-        f"/s/carriers/{carrier_id}/checklist/ati-absent",
-        **kwargs,
-    )
+        return client.post(f"/api/carriers/{carrier_id}/checklist/ati-absent", auth=auth, json=payload)
+    return client.post(f"/s/carriers/{carrier_id}/checklist/ati-absent", headers=HEADERS, json=payload)
+
+
+def _add_user(client, login: str, role: str, password: str) -> None:
+    with client.app.state.db.tx() as conn:
+        conn.execute(
+            """INSERT INTO users (login, display_name, role_code, password_hash, active, created_at)
+               VALUES (?, ?, ?, ?, 1, ?)""",
+            (login, login, role, hash_password(password), "2026-12-03T07:00:00"),
+        )
 
 
 def _write_fixture(path: Path, view: dict) -> dict:
@@ -431,3 +434,170 @@ def test_c1_ati_absent_bot_forbidden(client):
     view = _get(client, carrier_id)
     assert view["ati_absent"] is False
     assert _item(view, "C-ATI")["status"] == "empty"
+
+
+def test_c1_api_requires_real_human_user(client):
+    """Нет входа — 401; секрет шлюза на /api — 403; неверный пароль — 401; operator — 403."""
+    _add_user(client, "testoper", "operator", "test-operator-password")
+    ids = _seed(client)
+    carrier_id = ids["ip"]["carrier_id"]
+    item = _item(_get(client, carrier_id), "M-STS")
+    patch_url = f"/api/carriers/{carrier_id}/checklist/items/{item['id']}"
+    ati_url = f"/api/carriers/{carrier_id}/checklist/ati-absent"
+
+    # Ни человека, ни секрета.
+    assert client.patch(patch_url, json={"status": "green"}).status_code == 401
+    assert client.post(ati_url, json={"ati_absent": True}).status_code == 401
+
+    # Секрет шлюза на /api не заменяет вход человека, даже с kind=human в теле.
+    fake = {"kind": "human", "id": "test-dispatcher", "role": "dispatcher"}
+    assert client.patch(patch_url, headers=HEADERS, json={"status": "green", "actor": fake}).status_code == 403
+    assert client.post(ati_url, headers=HEADERS, json={"ati_absent": True, "actor": fake}).status_code == 403
+
+    # Неверный пароль.
+    assert client.patch(patch_url, auth=(DISP_LOGIN, "wrong-password"), json={"status": "green"}).status_code == 401
+    assert client.post(ati_url, auth=(DISP_LOGIN, "wrong-password"), json={"ati_absent": True}).status_code == 401
+
+    # Роль operator.
+    oper = ("testoper", "test-operator-password")
+    assert client.patch(patch_url, auth=oper, json={"status": "green"}).status_code == 403
+    assert client.post(ati_url, auth=oper, json={"ati_absent": True}).status_code == 403
+
+    unchanged = _get(client, carrier_id)
+    assert _item(unchanged, "M-STS")["status"] == "empty"
+    assert unchanged["ati_absent"] is False
+
+
+def test_c1_service_gateway_rejects_manual_statuses(client):
+    ids = _seed(client)
+    carrier_id = ids["ip"]["carrier_id"]
+    item = _item(_get(client, carrier_id), "M-STS")
+    fake = {"kind": "human", "id": "test-dispatcher", "role": "dispatcher"}
+    for status in ("green", "rejected"):
+        reply = client.patch(
+            f"/s/carriers/{carrier_id}/checklist/items/{item['id']}",
+            headers=HEADERS,
+            json={"status": status, "actor": fake, "note": "нечитаемо"},
+            auth=DISP_AUTH,
+        )
+        # Даже с верным Basic человека маршрут /s/* ручные статусы не принимает.
+        assert reply.status_code == 403, (status, reply.text)
+    ati = client.post(
+        f"/s/carriers/{carrier_id}/checklist/ati-absent",
+        headers=HEADERS,
+        json={"ati_absent": True, "actor": fake},
+        auth=DISP_AUTH,
+    )
+    assert ati.status_code == 403, ati.text
+    unchanged = _get(client, carrier_id)
+    assert _item(unchanged, "M-STS")["status"] == "empty"
+    assert _item(unchanged, "M-STS")["reviewed_by"] == ""
+    assert unchanged["ati_absent"] is False
+
+    for status in ("received", "review"):
+        reply = client.patch(
+            f"/s/carriers/{carrier_id}/checklist/items/{item['id']}",
+            headers=HEADERS,
+            json={"status": status, "source": "service"},
+        )
+        assert reply.status_code == 200, (status, reply.text)
+        assert _item(reply.json(), "M-STS")["status"] == status
+
+
+def test_c1_human_api_requires_json_and_same_origin(client):
+    ids = _seed(client)
+    carrier_id = ids["ip"]["carrier_id"]
+    item = _item(_get(client, carrier_id), "M-STS")
+    requests = (
+        ("patch", f"/api/carriers/{carrier_id}/checklist/items/{item['id']}", {"status": "green"}),
+        ("post", f"/api/carriers/{carrier_id}/checklist/ati-absent", {"ati_absent": True}),
+    )
+    for method, url, body in requests:
+        send = client.patch if method == "patch" else client.post
+        for media in ("text/plain", "application/json-patch+json"):
+            bad = send(url, auth=DISP_AUTH, content=b"{}", headers={"Content-Type": media})
+            assert bad.status_code == 415, (media, bad.text)
+        evil = send(url, auth=DISP_AUTH, json=body, headers={"Origin": "https://evil.example"})
+        assert evil.status_code == 403, evil.text
+        cross = send(url, auth=DISP_AUTH, json=body, headers={"Sec-Fetch-Site": "cross-site"})
+        assert cross.status_code == 403, cross.text
+        bad_token = send(
+            url, auth=DISP_AUTH, json=body, cookies={"delo_csrf": "a"}, headers={"X-CSRF-Token": "b"}
+        )
+        assert bad_token.status_code == 403, bad_token.text
+        good = send(url, auth=DISP_AUTH, json=body, headers={"Origin": "http://testserver"})
+        assert good.status_code == 200, good.text
+    final = _get(client, carrier_id)
+    assert _item(final, "M-STS")["status"] == "green"
+    assert final["ati_absent"] is True
+
+
+def test_c1_actor_ignores_request_body(client):
+    """parse_actor/actor_from_user: kind/role/id из тела не читаются."""
+    from app.checklist import actor_from_user, parse_actor
+
+    user = {"id": 7, "login": "testdisp", "role_code": "dispatcher"}
+    forged = {"actor": {"kind": "human", "id": "admin", "role": "admin"}}
+    assert parse_actor(forged, user) == actor_from_user(user)
+    assert parse_actor(forged, user)["id"] == "7"
+    assert parse_actor(forged, user)["role"] == "dispatcher"
+    assert parse_actor(forged, None) is None
+    assert actor_from_user({"login": "x", "role_code": "admin"}) is None
+
+
+def test_c1_basic_mode_dispatcher_sets_green_and_rejects_bad_origin(env, monkeypatch):
+    """AUTH_MODE=basic: диспетчер с Basic, своим Origin и JSON ставит green; чужой Origin — 403."""
+    monkeypatch.setenv("AUTH_MODE", "basic")
+    monkeypatch.setenv("DELO_USER_SERGEY_PASSWORD", "test-admin-password-1")
+    monkeypatch.setenv("C1_TRAINING_ENABLED", "1")
+    from app.main import create_app
+
+    basic = TestClient(create_app())
+    moment = "2026-12-03T07:00:00"
+    digest = hash_password(DISP_PASSWORD)
+    with basic.app.state.db.tx() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO roles (code, label) VALUES ('admin', 'Админ'), ('dispatcher', 'Диспетчер'), ('operator', 'Оператор')"
+        )
+        row = conn.execute("SELECT id FROM users WHERE login = ?", (DISP_LOGIN,)).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE users SET role_code = 'dispatcher', password_hash = ?, active = 1 WHERE login = ?",
+                (digest, DISP_LOGIN),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO users (login, display_name, role_code, password_hash, active, created_at)
+                   VALUES (?, 'Учебный диспетчер', 'dispatcher', ?, 1, ?)""",
+                (DISP_LOGIN, digest, moment),
+            )
+    ids = _seed(basic)
+    carrier_id = ids["ip"]["carrier_id"]
+    body = _upload(basic, carrier_id, "M-STS", filename="УЧЕБНОЕ-sts.png").json()
+    item = _item(body, "M-STS")
+    assert item["status"] == "review"
+    uid = str(_user_id(basic, DISP_LOGIN))
+    url = f"/api/carriers/{carrier_id}/checklist/items/{item['id']}"
+
+    denied = basic.patch(
+        url,
+        auth=DISP_AUTH,
+        json={"status": "green"},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert denied.status_code == 403, denied.text
+    leftover = _get(basic, carrier_id)
+    assert _item(leftover, "M-STS")["status"] == "review"
+    assert _item(leftover, "M-STS")["reviewed_by"] == ""
+
+    greened = basic.patch(
+        url,
+        auth=DISP_AUTH,
+        json={"status": "green"},
+        headers={"Origin": "http://testserver"},
+    )
+    assert greened.status_code == 200, greened.text
+    saved = _item(greened.json(), "M-STS")
+    assert saved["status"] == "green"
+    assert saved["reviewed_by"] == uid
+    assert saved["reviewed_by"] != DISP_LOGIN
