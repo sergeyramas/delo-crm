@@ -11,14 +11,18 @@
 
 ## API
 
-Все пути требуют секрет шлюза `X-Inbound-Secret`, как остальные `/s/*`.
+Сервисный шлюз `/s/*` требует секрет `X-Inbound-Secret`. Этот секрет даёт только бота/скрипт и **не** ставит `green`, `rejected` и отметку «кода ATI нет» (всегда **403**), даже если в теле написано `kind=human`.
+
+Человек входит как в Д21: HTTP Basic, учётка из таблицы `users` (`app/auth.py`). Ручные действия — только на `/api/carriers/{id}/checklist*` с ролью `dispatcher` или `admin`. Актёр и роль берутся из этой аутентификации; `kind`/`role`/`id` в JSON игнорируются (`parse_actor` тело не читает). В журнал (`reviewed_by`) пишется `users.id`, не логин.
 
 - `POST /s/checklists/c1-training` — создать учебные карточки (повтор не плодит дубли). Дополнительно нужен флаг окружения `C1_TRAINING_ENABLED=1` (только точное значение `1`; `true`/`yes`/`on` не включают). По умолчанию выключен. Если флаг выключен, ответ **404** «Учебный сид выключен.» — даже при верном секрете шлюза, чтобы на проде засев не прошёл.
-- `GET /s/carriers/{id}/checklist` — пункты, счётчик и флаги `pd_consent`, `ati_absent`.
+- `GET /s/carriers/{id}/checklist` — пункты, счётчик и флаги `pd_consent`, `ati_absent` (секрет шлюза).
 - `POST /s/carriers/{id}/checklist/consent` — учебный флаг согласия.
-- `POST /s/carriers/{id}/checklist/ati-absent` — отметка «кода ATI нет»: `{ "ati_absent": true, "actor": { "kind": "human", "id": "test-dispatcher", "role": "dispatcher" } }`. Роль только `dispatcher` или `admin`. Бот, скрипт и flash получают **403**. `{ "ati_absent": false, "actor": ... }` снимает отметку.
-- `POST /s/carriers/{id}/checklist/items/{code}/file` — загрузить учебный PNG/JPG/PDF.
-- `PATCH /s/carriers/{id}/checklist/items/{item_id}` — `{ "status": "green"|"rejected", "actor": { "kind": "human", "id": "test-dispatcher", "role": "dispatcher" }, "note": "..." }`.
+- `POST /s/carriers/{id}/checklist/items/{code}/file` — загрузить учебный PNG/JPG/PDF (секрет шлюза, без зелёной галочки).
+- `PATCH /s/carriers/{id}/checklist/items/{item_id}` и `POST /s/carriers/{id}/checklist/ati-absent` — ручные действия **запрещены** (403).
+- `GET /api/carriers/{id}/checklist` — тот же чек-лист для вошедшего человека.
+- `PATCH /api/carriers/{id}/checklist/items/{item_id}` — `{ "status": "green"|"rejected", "note": "..." }` при Basic-входе диспетчера или админа.
+- `POST /api/carriers/{id}/checklist/ati-absent` — `{ "ati_absent": true }` или `false`, тот же вход.
 
 ## Тесты
 

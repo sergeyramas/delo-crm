@@ -166,21 +166,26 @@ def is_human_actor(actor: dict | None) -> bool:
 
 
 def actor_from_user(request_user: dict | None) -> dict | None:
-    """Актор строится только из проверенного пользователя (app/auth.py: login, role_code).
+    """Актор строится только из проверенного пользователя (app/auth.py).
 
+    id — это users.id из аутентификации, не логин и не поле из JSON.
     JSON-тело запроса сюда не попадает и права повысить не может.
     """
     if not isinstance(request_user, dict):
         return None
+    user_id = request_user.get("id")
     login = clean(request_user.get("login"), 80)
     role = clean(request_user.get("role_code"), 40).lower()
-    if not login or not role:
+    if user_id in (None, "") or not login or not role:
         return None
-    return {"kind": "human", "id": login, "role": role}
+    return {"kind": "human", "id": str(user_id), "role": role, "login": login}
 
 
 def parse_actor(raw, request_user: dict | None = None) -> dict | None:
-    """Оставлена ради импортов. `raw` из JSON игнорируется, берётся только request_user."""
+    """Оставлена ради импортов. `raw` из JSON полностью игнорируется (kind/role/id тела не читаются).
+
+    Берётся только request_user из серверной аутентификации.
+    """
     return actor_from_user(request_user)
 
 

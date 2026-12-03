@@ -69,6 +69,12 @@ def _item(view: dict, code: str) -> dict:
     raise AssertionError(f"нет пункта {code}")
 
 
+def _user_id(client, login: str) -> str:
+    row = client.app.state.db.one("SELECT id FROM users WHERE login = ?", (login,))
+    assert row, login
+    return str(row["id"])
+
+
 def _add_user(client, login: str, role: str, password: str = PASSWORD) -> None:
     digest = hash_password(password)
     with client.app.state.db.tx() as conn:
@@ -230,7 +236,7 @@ def test_human_routes_require_real_user(client):
     assert client.patch(patch_url, auth=("oper", PASSWORD), json={"status": "green"}).status_code == 403
     assert client.post(ati_url, auth=("oper", PASSWORD), json={"ati_absent": True}).status_code == 403
 
-    # Диспетчер с поддельным actor в JSON: ставится, reviewed_by — логин из Basic.
+    # Диспетчер с поддельным actor в JSON: ставится, reviewed_by — users.id из Basic.
     greened = client.patch(
         patch_url,
         auth=("disp1", PASSWORD),
@@ -238,7 +244,7 @@ def test_human_routes_require_real_user(client):
     )
     assert greened.status_code == 200, greened.text
     assert _item(greened.json(), "M-STS")["status"] == "green"
-    assert _item(greened.json(), "M-STS")["reviewed_by"] == "disp1"
+    assert _item(greened.json(), "M-STS")["reviewed_by"] == _user_id(client, "disp1")
 
     marked = client.post(
         ati_url,
@@ -250,7 +256,7 @@ def test_human_routes_require_real_user(client):
     ati = _item(marked.json(), "C-ATI")
     assert ati["status"] == "green"
     assert ati["note"] == "кода ATI нет"
-    assert ati["reviewed_by"] == "disp1"
+    assert ati["reviewed_by"] == _user_id(client, "disp1")
 
 
 def test_carrier_and_file_acl(client):
@@ -853,24 +859,24 @@ def test_service_patch_keeps_manual_green_and_rejected(client):
 
     green = client.patch(human_url, auth=auth, json={"status": "green"})
     assert green.status_code == 200, green.text
-    assert _item(green.json(), "M-STS")["reviewed_by"] == "disp_a"
+    assert _item(green.json(), "M-STS")["reviewed_by"] == _user_id(client, "disp_a")
 
     blocked = client.patch(service_url, headers=HEADERS, json={"status": "review"})
     assert blocked.status_code == 409, blocked.text
     view = _service_view(client, carrier_id, vehicle_id=vehicle_id)
     assert _item(view, "M-STS")["status"] == "green"
-    assert _item(view, "M-STS")["reviewed_by"] == "disp_a"
+    assert _item(view, "M-STS")["reviewed_by"] == _user_id(client, "disp_a")
 
     rejected = client.patch(human_url, auth=auth, json={"status": "rejected", "note": "нечитаемо"})
     assert rejected.status_code == 200, rejected.text
-    assert _item(rejected.json(), "M-STS")["reviewed_by"] == "disp_a"
+    assert _item(rejected.json(), "M-STS")["reviewed_by"] == _user_id(client, "disp_a")
 
     blocked = client.patch(service_url, headers=HEADERS, json={"status": "received"})
     assert blocked.status_code == 409, blocked.text
     view = _service_view(client, carrier_id, vehicle_id=vehicle_id)
     kept = _item(view, "M-STS")
     assert kept["status"] == "rejected"
-    assert kept["reviewed_by"] == "disp_a"
+    assert kept["reviewed_by"] == _user_id(client, "disp_a")
     assert kept["note"] == "нечитаемо"
 
 
