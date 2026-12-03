@@ -150,19 +150,26 @@ def test_gateway_bot_cannot_set_green(client):
     driver_id = _driver(client, carrier_id, name=NAME).json()["id"]
     uploaded = _upload(client, carrier_id, "V-LICENSE", driver_id).json()
     item = _item(uploaded, "V-LICENSE")
+    fake = {"kind": "human", "id": "test-dispatcher", "role": "dispatcher"}
 
-    reply = _patch(
-        client,
-        carrier_id,
-        item["id"],
-        "green",
-        actor={"kind": "human", "id": "test-dispatcher", "role": "dispatcher"},
-        auth=None,
+    on_api = client.patch(
+        f"/api/carriers/{carrier_id}/checklist/items/{item['id']}",
+        headers=HEADERS,
+        json={"status": "green", "actor": fake},
     )
-    assert reply.status_code == 403, reply.text
+    assert on_api.status_code == 403, on_api.text
+
+    on_service = client.patch(
+        f"/s/carriers/{carrier_id}/checklist/items/{item['id']}",
+        headers=HEADERS,
+        json={"status": "green"},
+    )
+    assert on_service.status_code == 403, on_service.text
+
     view = _get(client, carrier_id, driver_id)
     assert _item(view, "V-LICENSE")["status"] == "review"
     assert _item(view, "V-LICENSE")["reviewed_by"] == ""
+    assert view["counter"]["x"] == uploaded["counter"]["x"]
 
 
 def test_dedup_by_name_and_self_driven(client):
