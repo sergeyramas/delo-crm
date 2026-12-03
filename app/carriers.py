@@ -533,29 +533,62 @@ def _vehicle_public(conn, vehicle_id: int) -> dict:
     return public_vehicle(dict(row), _one_file(files, "sts"))
 
 
-def _driver_values(payload: dict, moment: str) -> dict:
+_PASSPORT_FIELDS = (
+    "passport_series",
+    "passport_number",
+    "passport_issued_by",
+    "passport_issued_at",
+    "passport_dept_code",
+)
+
+
+def _optional_date(value, label: str) -> str:
+    text = clean(value, 10)
+    if not text:
+        return ""
+    return _date(text, label)
+
+
+def _optional_phone(value) -> str:
+    text = clean(value, 80)
+    if not text:
+        return ""
+    return _phone(text)
+
+
+def _normalized_name(value) -> str:
+    return " ".join(str(value or "").casefold().replace("ё", "е").split())
+
+
+def _driver_values(payload: dict, moment: str, existing: dict | None = None) -> dict:
+    existing = existing or {}
     consent = _flag(payload.get("consent"))
-    if not consent:
-        raise ApiError(422, "Нужно согласие водителя на передачу данных.")
-    return {
+    if consent:
+        consent_at = existing.get("consent_at") or moment
+    else:
+        consent_at = ""
+    values = {
         "name": _need(payload.get("name"), 200, "ФИО"),
-        "birth_date": _date(payload.get("birth_date"), "Дата рождения"),
-        "phone": _phone(payload.get("phone")),
-        "passport_series": _need(payload.get("passport_series"), 20, "Серия паспорта"),
-        "passport_number": _need(payload.get("passport_number"), 20, "Номер паспорта"),
-        "passport_issued_by": _need(payload.get("passport_issued_by"), 300, "Кем выдан паспорт"),
-        "passport_issued_at": _date(payload.get("passport_issued_at"), "Дата выдачи паспорта"),
-        "passport_dept_code": _need(payload.get("passport_dept_code"), 20, "Код подразделения"),
-        "license_series": _need(payload.get("license_series"), 20, "Серия ВУ"),
-        "license_number": _need(payload.get("license_number"), 20, "Номер ВУ"),
-        "license_issued_at": _date(payload.get("license_issued_at"), "Дата выдачи ВУ"),
-        "license_issued_by": _need(payload.get("license_issued_by"), 120, "Кем выдано ВУ"),
-        "license_valid_until": _date(payload.get("license_valid_until"), "ВУ действует до"),
-        "license_categories": _need(payload.get("license_categories"), 80, "Категории ВУ"),
-        "consent": 1,
-        "consent_at": moment,
+        "birth_date": _optional_date(payload.get("birth_date"), "Дата рождения"),
+        "phone": _optional_phone(payload.get("phone")),
+        "passport_series": clean(payload.get("passport_series"), 20),
+        "passport_number": clean(payload.get("passport_number"), 20),
+        "passport_issued_by": clean(payload.get("passport_issued_by"), 300),
+        "passport_issued_at": _optional_date(payload.get("passport_issued_at"), "Дата выдачи паспорта"),
+        "passport_dept_code": clean(payload.get("passport_dept_code"), 20),
+        "license_series": clean(payload.get("license_series"), 20),
+        "license_number": clean(payload.get("license_number"), 20),
+        "license_issued_at": _optional_date(payload.get("license_issued_at"), "Дата выдачи ВУ"),
+        "license_issued_by": clean(payload.get("license_issued_by"), 120),
+        "license_valid_until": _optional_date(payload.get("license_valid_until"), "ВУ действует до"),
+        "license_categories": clean(payload.get("license_categories"), 80),
+        "consent": 1 if consent else 0,
+        "consent_at": consent_at,
         "user_is_carrier": _flag(payload.get("user_is_carrier")),
     }
+    if not values["consent"] and any(values[key] for key in _PASSPORT_FIELDS):
+        raise ApiError(409, "Паспорт без согласия на обработку персональных данных не принимаем.")
+    return values
 
 
 def create_driver(conn, carrier_id: int, payload: dict, moment: str) -> dict:
@@ -582,6 +615,35 @@ def create_driver(conn, carrier_id: int, payload: dict, moment: str) -> dict:
     return _driver_public(conn, int(cur.lastrowid))
 
 
+def create_or_get_driver(conn, carrier_id: int, payload: dict, moment: str) -> tuple[dict, bool]:
+    """Создать водителя или вернуть уже существующую карточку по ключу дедупа."""
+    _load_carrier(conn, carrier_id)
+    _driver_values(payload, moment)
+    self_driven = _flag(payload.get("user_is_carrier"))
+    if self_driven:
+        row = conn.execute(
+            "SELECT id FROM drivers WHERE carrier_id = ? AND user_is_carrier = 1 ORDER BY id LIMIT 1",
+            (carrier_id,),
+        ).fetchone()
+        if row:
+            return _driver_public(conn, int(row["id"])), False
+    wanted = _normalized_name(payload.get("name"))
+    for row in conn.execute(
+        "SELECT id, name, user_is_carrier FROM drivers WHERE carrier_id = ? ORDER BY id",
+        (carrier_id,),
+    ):
+        if _normalized_name(row["name"]) == wanted:
+            if self_driven and not row["user_is_carrier"]:
+                conn.execute(
+                    "UPDATE drivers SET user_is_carrier = 1, updated_at = ? WHERE id = ?",
+                    (moment, int(row["id"])),
+                )
+                conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+                _sync_checklist(conn, carrier_id, moment)
+            return _driver_public(conn, int(row["id"])), False
+    return create_driver(conn, carrier_id, payload, moment), True
+
+
 def update_driver(conn, carrier_id: int, driver_id: int, payload: dict, moment: str) -> dict:
     row = _own_driver(conn, carrier_id, driver_id)
     merged = {**row, **{key: payload[key] for key in payload if payload[key] is not None}}
@@ -589,7 +651,7 @@ def update_driver(conn, carrier_id: int, driver_id: int, payload: dict, moment: 
         merged["consent"] = row["consent"]
     if "user_is_carrier" not in payload:
         merged["user_is_carrier"] = row["user_is_carrier"]
-    values = _driver_values(merged, row["consent_at"] or moment)
+    values = _driver_values(merged, moment, existing=row)
     sets = ", ".join(f"{key} = ?" for key in values)
     conn.execute(
         f"UPDATE drivers SET {sets}, updated_at = ? WHERE id = ?",
