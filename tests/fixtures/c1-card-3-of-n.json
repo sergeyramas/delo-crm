@@ -67,7 +67,7 @@
       "required": true,
       "status": "green",
       "source": "upload",
-      "reviewed_by": "test-dispatcher",
+      "reviewed_by": "3",
       "note": ""
     },
     {
@@ -97,7 +97,7 @@
       "required": true,
       "status": "green",
       "source": "upload",
-      "reviewed_by": "test-dispatcher",
+      "reviewed_by": "3",
       "note": ""
     },
     {
@@ -107,7 +107,7 @@
       "required": true,
       "status": "green",
       "source": "upload",
-      "reviewed_by": "test-andrey",
+      "reviewed_by": "3",
       "note": ""
     },
     {

@@ -5,9 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from app.auth import hash_password
 from app.checklist import (
-    TEST_ANDREY,
-    TEST_DISPATCHER,
     TRAINING_PNG,
     apply_system_status,
     card_json,
@@ -23,11 +22,33 @@ FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
 ZERO_FIXTURE = FIXTURE_DIR / "c1-card-0-of-n.json"
 THREE_FIXTURE = FIXTURE_DIR / "c1-card-3-of-n.json"
 
+DISP_LOGIN = "testdisp"
+DISP_PASSWORD = "test-dispatcher-password"
+DISP_AUTH = (DISP_LOGIN, DISP_PASSWORD)
+
 
 @pytest.fixture(autouse=True)
-def _enable_c1_training(env, monkeypatch):
+def _enable_c1_training(env, monkeypatch, client):
     # После conftest.env, который снимает флаг: сид в этих тестах включён.
     monkeypatch.setenv("C1_TRAINING_ENABLED", "1")
+    moment = "2026-12-03T07:00:00"
+    digest = hash_password(DISP_PASSWORD)
+    with client.app.state.db.tx() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO roles (code, label) VALUES ('admin', 'Админ'), ('dispatcher', 'Диспетчер'), ('operator', 'Оператор')"
+        )
+        row = conn.execute("SELECT id FROM users WHERE login = ?", (DISP_LOGIN,)).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE users SET role_code = 'dispatcher', password_hash = ?, active = 1 WHERE login = ?",
+                (digest, DISP_LOGIN),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO users (login, display_name, role_code, password_hash, active, created_at)
+                   VALUES (?, 'Учебный диспетчер', 'dispatcher', ?, 1, ?)""",
+                (DISP_LOGIN, digest, moment),
+            )
 
 
 def _codes(view, required_only=False):
@@ -42,6 +63,12 @@ def _item(view, code):
         if item["code"] == code:
             return item
     raise AssertionError(f"нет пункта {code}")
+
+
+def _user_id(client, login=DISP_LOGIN) -> int:
+    row = client.app.state.db.one("SELECT id FROM users WHERE login = ?", (login,))
+    assert row, login
+    return int(row["id"])
 
 
 def _seed(client):
@@ -70,14 +97,31 @@ def _upload(client, carrier_id, code, filename="УЧЕБНОЕ.png", driver_id=N
     )
 
 
-def _patch(client, carrier_id, item_id, status, actor, note=""):
-    payload = {"status": status, "actor": actor}
+def _patch(client, carrier_id, item_id, status, actor=None, note="", auth=DISP_AUTH):
+    payload = {"status": status}
+    if actor is not None:
+        payload["actor"] = actor
     if note:
         payload["note"] = note
+    kwargs = {"headers": HEADERS, "json": payload}
+    if auth:
+        kwargs["auth"] = auth
     return client.patch(
         f"/s/carriers/{carrier_id}/checklist/items/{item_id}",
-        headers=HEADERS,
-        json=payload,
+        **kwargs,
+    )
+
+
+def _ati_absent(client, carrier_id, flag, actor=None, auth=DISP_AUTH):
+    payload = {"ati_absent": flag}
+    if actor is not None:
+        payload["actor"] = actor
+    kwargs = {"headers": HEADERS, "json": payload}
+    if auth:
+        kwargs["auth"] = auth
+    return client.post(
+        f"/s/carriers/{carrier_id}/checklist/ati-absent",
+        **kwargs,
     )
 
 
@@ -158,13 +202,13 @@ def test_c1_scenario_upload_consent_green_and_fixtures(client):
     assert zero["counter"]["x"] == 0
     assert _item({"items": zero["items"]}, "M-STS")["status"] == "review"
 
-    greened = _patch(client, carrier_id, _item(body, "M-STS")["id"], "green", TEST_DISPATCHER)
+    greened = _patch(client, carrier_id, _item(body, "M-STS")["id"], "green")
     assert greened.status_code == 200, greened.text
     after_sts = greened.json()
     assert _item(after_sts, "M-STS")["status"] == "green"
     assert after_sts["counter"]["x"] == 1
     assert after_sts["counter"]["label"] == f"1 из {n}"
-    assert _item(after_sts, "M-STS")["reviewed_by"] == "test-dispatcher"
+    assert _item(after_sts, "M-STS")["reviewed_by"] == str(_user_id(client))
 
     denied = _upload(client, carrier_id, "V-PASSPORT", filename="УЧЕБНОЕ-passport.png", driver_id=driver_id)
     assert denied.status_code == 409, denied.text
@@ -191,7 +235,6 @@ def test_c1_scenario_upload_consent_green_and_fixtures(client):
         carrier_id,
         _item(passport.json(), "V-PASSPORT")["id"],
         "green",
-        TEST_DISPATCHER,
     )
     assert passport_green.status_code == 200, passport_green.text
     assert passport_green.json()["counter"]["x"] == 2
@@ -203,7 +246,6 @@ def test_c1_scenario_upload_consent_green_and_fixtures(client):
         carrier_id,
         _item(license_up.json(), "V-LICENSE")["id"],
         "green",
-        TEST_ANDREY,
     )
     assert license_green.status_code == 200, license_green.text
     three = license_green.json()
@@ -246,20 +288,16 @@ def test_c1_only_human_sets_green_rejected_not_counted(client):
     assert item["status"] == "review"
     x_before = view["counter"]["x"]
 
-    bot = _patch(client, carrier_id, item["id"], "green", {"kind": "bot", "id": "flash", "role": "agent"})
+    bot = _patch(client, carrier_id, item["id"], "green", {"kind": "bot", "id": "flash", "role": "agent"}, auth=None)
     assert bot.status_code == 403, bot.text
     leftover = _get(client, carrier_id)
     assert _item(leftover, "M-OSAGO")["status"] == "review"
     assert leftover["counter"]["x"] == x_before
 
-    system = _patch(client, carrier_id, item["id"], "green", {"kind": "system", "id": "script", "role": "admin"})
+    system = _patch(client, carrier_id, item["id"], "green", {"kind": "system", "id": "script", "role": "admin"}, auth=None)
     assert system.status_code == 403, system.text
 
-    no_actor = client.patch(
-        f"/s/carriers/{carrier_id}/checklist/items/{item['id']}",
-        headers=HEADERS,
-        json={"status": "green"},
-    )
+    no_actor = _patch(client, carrier_id, item["id"], "green", auth=None)
     assert no_actor.status_code == 403, no_actor.text
 
     with client.app.state.db.tx() as conn:
@@ -274,7 +312,6 @@ def test_c1_only_human_sets_green_rejected_not_counted(client):
         carrier_id,
         item["id"],
         "rejected",
-        TEST_DISPATCHER,
         note="нечитаемо, переснимите",
     )
     assert rejected.status_code == 200, rejected.text
@@ -322,40 +359,75 @@ def test_c1_ati_absent_mark_and_unset(client):
     assert _item(start, "C-ATI")["status"] == "empty"
     assert _item(start, "C-ATI")["required"] is True
 
-    bot = client.post(
-        f"/s/carriers/{carrier_id}/checklist/ati-absent",
-        headers=HEADERS,
-        json={"ati_absent": True, "actor": {"kind": "bot", "id": "flash", "role": "agent"}},
-    )
+    bot = _ati_absent(client, carrier_id, True, actor={"kind": "bot", "id": "flash", "role": "agent"}, auth=None)
     assert bot.status_code == 403, bot.text
     leftover = _get(client, carrier_id)
     assert leftover["ati_absent"] is False
     assert _item(leftover, "C-ATI")["status"] == "empty"
     assert leftover["counter"]["x"] == x_before
 
-    marked = client.post(
-        f"/s/carriers/{carrier_id}/checklist/ati-absent",
-        headers=HEADERS,
-        json={"ati_absent": True, "actor": TEST_DISPATCHER},
-    )
+    marked = _ati_absent(client, carrier_id, True)
     assert marked.status_code == 200, marked.text
     body = marked.json()
     assert body["ati_absent"] is True
     ati = _item(body, "C-ATI")
     assert ati["status"] == "green"
     assert ati["note"] == "кода ATI нет"
-    assert ati["reviewed_by"] == "test-dispatcher"
+    assert ati["reviewed_by"] == str(_user_id(client))
     assert body["counter"]["x"] == x_before + 1
     assert body["counter"]["n"] == n
     assert body["counter"]["label"] == f"{x_before + 1} из {n}"
 
-    cleared = client.post(
-        f"/s/carriers/{carrier_id}/checklist/ati-absent",
-        headers=HEADERS,
-        json={"ati_absent": False, "actor": TEST_ANDREY},
-    )
+    cleared = _ati_absent(client, carrier_id, False)
     assert cleared.status_code == 200, cleared.text
     after = cleared.json()
     assert after["ati_absent"] is False
     assert _item(after, "C-ATI")["status"] == "empty"
     assert after["counter"]["x"] == x_before
+
+
+def test_c1_bot_secret_cannot_pose_as_human(client):
+    ids = _seed(client)
+    carrier_id = ids["ip"]["carrier_id"]
+    body = _upload(client, carrier_id, "M-OSAGO", filename="УЧЕБНОЕ-osago.png").json()
+    item = _item(body, "M-OSAGO")
+    reply = _patch(
+        client,
+        carrier_id,
+        item["id"],
+        "green",
+        actor={"kind": "human", "id": "test-dispatcher", "role": "dispatcher"},
+        auth=None,
+    )
+    assert reply.status_code == 403, reply.text
+    leftover = _get(client, carrier_id)
+    assert _item(leftover, "M-OSAGO")["status"] == "review"
+    assert _item(leftover, "M-OSAGO")["reviewed_by"] == ""
+
+
+def test_c1_authenticated_human_sets_green_with_user_id(client):
+    ids = _seed(client)
+    carrier_id = ids["ip"]["carrier_id"]
+    body = _upload(client, carrier_id, "M-STS", filename="УЧЕБНОЕ-sts.png").json()
+    uid = str(_user_id(client))
+    greened = _patch(client, carrier_id, _item(body, "M-STS")["id"], "green")
+    assert greened.status_code == 200, greened.text
+    item = _item(greened.json(), "M-STS")
+    assert item["status"] == "green"
+    assert item["reviewed_by"] == uid
+
+
+def test_c1_ati_absent_bot_forbidden(client):
+    ids = _seed(client)
+    carrier_id = ids["ip"]["carrier_id"]
+    reply = _ati_absent(
+        client,
+        carrier_id,
+        True,
+        actor={"kind": "human", "id": "test-dispatcher", "role": "dispatcher"},
+        auth=None,
+    )
+    assert reply.status_code == 403, reply.text
+    view = _get(client, carrier_id)
+    assert view["ati_absent"] is False
+    assert _item(view, "C-ATI")["status"] == "empty"

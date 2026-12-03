@@ -544,7 +544,7 @@ async def checklist_ati_absent(request: Request, carrier_id: int):
             conn,
             carrier_id,
             payload,
-            request_user=getattr(request.state, "user", None),
+            request=request,
             moment=now_iso(),
         )
 
@@ -591,6 +591,6 @@ async def checklist_patch(request: Request, carrier_id: int, item_id: int):
             carrier_id,
             item_id,
             payload,
-            request_user=getattr(request.state, "user", None),
+            request=request,
             moment=now_iso(),
         )

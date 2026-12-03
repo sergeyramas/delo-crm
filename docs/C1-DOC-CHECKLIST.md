@@ -13,12 +13,14 @@
 
 Все пути требуют секрет шлюза `X-Inbound-Secret`, как остальные `/s/*`.
 
+Зелёную галочку, отклонение и отметку «кода ATI нет» ставит только человек, вошедший в Д21 (HTTP Basic, учётка из таблицы `users`, роль `dispatcher` или `admin`). Актёр и роль берутся из этой аутентификации, не из тела запроса: `kind`/`role`/`id` в JSON игнорируются, а при расхождении с входом приходит **403**. Один секрет шлюза даёт только `kind=bot/script` и для этих действий отвечает **403**, даже если в теле написано `kind=human`. В журнал (`reviewed_by`) пишется `users.id` вошедшего.
+
 - `POST /s/checklists/c1-training` — создать учебные карточки (повтор не плодит дубли). Дополнительно нужен флаг окружения `C1_TRAINING_ENABLED=1` (только точное значение `1`; `true`/`yes`/`on` не включают). По умолчанию выключен. Если флаг выключен, ответ **404** «Учебный сид выключен.» — даже при верном секрете шлюза, чтобы на проде засев не прошёл.
 - `GET /s/carriers/{id}/checklist` — пункты, счётчик и флаги `pd_consent`, `ati_absent`.
 - `POST /s/carriers/{id}/checklist/consent` — учебный флаг согласия.
-- `POST /s/carriers/{id}/checklist/ati-absent` — отметка «кода ATI нет»: `{ "ati_absent": true, "actor": { "kind": "human", "id": "test-dispatcher", "role": "dispatcher" } }`. Роль только `dispatcher` или `admin`. Бот, скрипт и flash получают **403**. `{ "ati_absent": false, "actor": ... }` снимает отметку.
-- `POST /s/carriers/{id}/checklist/items/{code}/file` — загрузить учебный PNG/JPG/PDF.
-- `PATCH /s/carriers/{id}/checklist/items/{item_id}` — `{ "status": "green"|"rejected", "actor": { "kind": "human", "id": "test-dispatcher", "role": "dispatcher" }, "note": "..." }`.
+- `POST /s/carriers/{id}/checklist/ati-absent` — отметка «кода ATI нет»: `{ "ati_absent": true }`. Нужна авторизация человека (Basic). Бот с одним секретом шлюза получает **403**. `{ "ati_absent": false }` снимает отметку.
+- `POST /s/carriers/{id}/checklist/items/{code}/file` — загрузить учебный PNG/JPG/PDF (секрет шлюза, без зелёной галочки).
+- `PATCH /s/carriers/{id}/checklist/items/{item_id}` — `{ "status": "green"|"rejected", "note": "..." }` при авторизации человека.
 
 ## Тесты
 
