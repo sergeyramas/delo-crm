@@ -13,6 +13,7 @@ from app.checklist import (
     seed_c1_training,
 )
 import pytest
+from fastapi.testclient import TestClient
 
 from app.logic import ApiError
 from tests.conftest import SECRET
@@ -542,3 +543,61 @@ def test_c1_actor_ignores_request_body(client):
     assert parse_actor(forged, user)["role"] == "dispatcher"
     assert parse_actor(forged, None) is None
     assert actor_from_user({"login": "x", "role_code": "admin"}) is None
+
+
+def test_c1_basic_mode_dispatcher_sets_green_and_rejects_bad_origin(env, monkeypatch):
+    """AUTH_MODE=basic: диспетчер с Basic, своим Origin и JSON ставит green; чужой Origin — 403."""
+    monkeypatch.setenv("AUTH_MODE", "basic")
+    monkeypatch.setenv("DELO_USER_SERGEY_PASSWORD", "test-admin-password-1")
+    monkeypatch.setenv("C1_TRAINING_ENABLED", "1")
+    from app.main import create_app
+
+    basic = TestClient(create_app())
+    moment = "2026-12-03T07:00:00"
+    digest = hash_password(DISP_PASSWORD)
+    with basic.app.state.db.tx() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO roles (code, label) VALUES ('admin', 'Админ'), ('dispatcher', 'Диспетчер'), ('operator', 'Оператор')"
+        )
+        row = conn.execute("SELECT id FROM users WHERE login = ?", (DISP_LOGIN,)).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE users SET role_code = 'dispatcher', password_hash = ?, active = 1 WHERE login = ?",
+                (digest, DISP_LOGIN),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO users (login, display_name, role_code, password_hash, active, created_at)
+                   VALUES (?, 'Учебный диспетчер', 'dispatcher', ?, 1, ?)""",
+                (DISP_LOGIN, digest, moment),
+            )
+    ids = _seed(basic)
+    carrier_id = ids["ip"]["carrier_id"]
+    body = _upload(basic, carrier_id, "M-STS", filename="УЧЕБНОЕ-sts.png").json()
+    item = _item(body, "M-STS")
+    assert item["status"] == "review"
+    uid = str(_user_id(basic, DISP_LOGIN))
+    url = f"/api/carriers/{carrier_id}/checklist/items/{item['id']}"
+
+    denied = basic.patch(
+        url,
+        auth=DISP_AUTH,
+        json={"status": "green"},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert denied.status_code == 403, denied.text
+    leftover = _get(basic, carrier_id)
+    assert _item(leftover, "M-STS")["status"] == "review"
+    assert _item(leftover, "M-STS")["reviewed_by"] == ""
+
+    greened = basic.patch(
+        url,
+        auth=DISP_AUTH,
+        json={"status": "green"},
+        headers={"Origin": "http://testserver"},
+    )
+    assert greened.status_code == 200, greened.text
+    saved = _item(greened.json(), "M-STS")
+    assert saved["status"] == "green"
+    assert saved["reviewed_by"] == uid
+    assert saved["reviewed_by"] != DISP_LOGIN
