@@ -566,6 +566,39 @@ CREATE TABLE IF NOT EXISTS driver_idempotency (
     status_code INTEGER NOT NULL DEFAULT 200,
     created_at TEXT NOT NULL
 );
+
+-- W4 N4-1: исходящая отправка подписанного заказа заказчику через мост N3-5.
+-- Один idempotency_key = одна попытка. Строка со status='sending' фиксируется
+-- коммитом ДО сетевого вызова: повтор запроса не отправляет письмо заново.
+-- ПДн нет: только ссылки на дело/получателя и sha256 вложения.
+CREATE TABLE IF NOT EXISTS bridge_order_sends (
+    idempotency_key TEXT PRIMARY KEY,
+    case_ref TEXT,
+    recipient_ref TEXT,
+    file_sha256 TEXT,
+    status TEXT,
+    stage TEXT,
+    message_id TEXT,
+    created_at TEXT
+);
+
+-- W4 N4-2c: квитанции доставки заказа. receipt_sha256 уникален: повтор
+-- квитанции идемпотентен. Ручная (manual_upload) всегда создаёт новую строку
+-- и никогда не перезаписывает серверную (source='server').
+CREATE TABLE IF NOT EXISTS bridge_delivery_receipts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_ref TEXT,
+    sign_id INTEGER,
+    source TEXT,
+    channel TEXT,
+    max_message_id TEXT,
+    sent_at_msk TEXT,
+    file_sha256 TEXT,
+    receipt_sha256 TEXT UNIQUE,
+    created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_bridge_delivery_receipts_sign
+    ON bridge_delivery_receipts(sign_id, source);
 """
 
 
