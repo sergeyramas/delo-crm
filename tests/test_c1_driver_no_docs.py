@@ -204,4 +204,21 @@ def test_dedup_hired_then_self_driven(client):
     same = _driver(client, carrier_id, name="  тестов   ТЕСТ тестович ", user_is_carrier=1)
     assert same.status_code == 200, same.text
     assert same.json()["id"] == hired.json()["id"]
+    assert same.json()["user_is_carrier"] is True
+    first, promoted = hired.json(), same.json()
+    for key, value in first.items():
+        if key == "user_is_carrier":
+            continue
+        assert promoted[key] == value, key
+    assert _driver_count(client, carrier_id) == 1
+
+
+def test_dedup_treats_yo_as_ye(client):
+    carrier_id = _carrier(client)
+    first = _driver(client, carrier_id, name="Тёстов Тест Тестович")
+    assert first.status_code == 201, first.text
+
+    same = _driver(client, carrier_id, name="Тестов Тест Тестович")
+    assert same.status_code == 200, same.text
+    assert same.json()["id"] == first.json()["id"]
     assert _driver_count(client, carrier_id) == 1

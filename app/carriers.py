@@ -557,7 +557,7 @@ def _optional_phone(value) -> str:
 
 
 def _normalized_name(value) -> str:
-    return " ".join(str(value or "").casefold().split())
+    return " ".join(str(value or "").casefold().replace("ё", "е").split())
 
 
 def _driver_values(payload: dict, moment: str, existing: dict | None = None) -> dict:
@@ -628,8 +628,18 @@ def create_or_get_driver(conn, carrier_id: int, payload: dict, moment: str) -> t
         if row:
             return _driver_public(conn, int(row["id"])), False
     wanted = _normalized_name(payload.get("name"))
-    for row in conn.execute("SELECT id, name FROM drivers WHERE carrier_id = ? ORDER BY id", (carrier_id,)):
+    for row in conn.execute(
+        "SELECT id, name, user_is_carrier FROM drivers WHERE carrier_id = ? ORDER BY id",
+        (carrier_id,),
+    ):
         if _normalized_name(row["name"]) == wanted:
+            if self_driven and not row["user_is_carrier"]:
+                conn.execute(
+                    "UPDATE drivers SET user_is_carrier = 1, updated_at = ? WHERE id = ?",
+                    (moment, int(row["id"])),
+                )
+                conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+                _sync_checklist(conn, carrier_id, moment)
             return _driver_public(conn, int(row["id"])), False
     return create_driver(conn, carrier_id, payload, moment), True
 
