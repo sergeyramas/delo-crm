@@ -43,6 +43,12 @@ def _db(client):
     return client.app.state.db
 
 
+def _user_id(client, login: str) -> str:
+    row = _db(client).one("SELECT id FROM users WHERE login = ?", (login,))
+    assert row, login
+    return str(row["id"])
+
+
 def _new_training_carrier(client, *, name: str = "ИП Тестов Тест Тестович", inn: str = "000000000401") -> int:
     with _db(client).tx() as conn:
         detail = create_carrier(
@@ -178,7 +184,7 @@ def test_filled_card_switch_to_self_driven_hides_and_blocks_duplicates_with_hist
     vp_before = _db_item(client, vp["id"])
     vph_before = _db_item(client, vph["id"])
     assert vp_before["status"] == "green"
-    assert vp_before["reviewed_by"] == ADMIN
+    assert vp_before["reviewed_by"] == _user_id(client, ADMIN)
     assert vp_before["file_id"] is not None
     assert vph_before["status"] == "green"
 
@@ -237,7 +243,7 @@ def test_filled_card_switch_to_self_driven_hides_and_blocks_duplicates_with_hist
         assert e_sys.value.status == 409
 
         with pytest.raises(ApiError) as e_hum:
-            apply_human_status(conn, vp["id"], "green", actor_from_user({"login": ADMIN, "role_code": "admin"}))
+            apply_human_status(conn, vp["id"], "green", actor_from_user(_db(client).one("SELECT * FROM users WHERE login = ?", (ADMIN,))))
         assert e_hum.value.status == 409
 
     # После всех попыток записи история в БД осталась неизменной.
@@ -259,7 +265,7 @@ def test_filled_card_switch_to_self_driven_hides_and_blocks_duplicates_with_hist
     assert vph_back["required"] is True
     assert vp_back["status"] == "green"
     assert vp_back["file_id"] == vp_before["file_id"]
-    assert vp_back["reviewed_by"] == ADMIN
+    assert vp_back["reviewed_by"] == _user_id(client, ADMIN)
     assert vp_back["note"] == "паспорт ок"
     assert vph_back["status"] == "green"
     assert vph_back["note"] == "телефон ок"

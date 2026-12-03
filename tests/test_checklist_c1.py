@@ -97,6 +97,12 @@ def _basic_auth(login: str, password: str = PASSWORD) -> dict:
     return {"Authorization": f"Basic {raw}"}
 
 
+def _user_id(client, login: str) -> str:
+    row = client.app.state.db.one("SELECT id FROM users WHERE login = ?", (login,))
+    assert row, login
+    return str(row["id"])
+
+
 def _ensure_user(client, login: str, role: str, password: str = PASSWORD) -> None:
     """Кладёт тестового человека в users с хэшем пароля (не ПДн, вымышленный логин)."""
     digest = hash_password(password)
@@ -234,7 +240,7 @@ def test_c1_scenario_upload_consent_green_and_fixtures(client):
     assert _item(after_sts, "M-STS")["status"] == "green"
     assert after_sts["counter"]["x"] == 1
     assert after_sts["counter"]["label"] == f"1 из {n}"
-    assert _item(after_sts, "M-STS")["reviewed_by"] == "disp1"
+    assert _item(after_sts, "M-STS")["reviewed_by"] == _user_id(client, "disp1")
 
     denied = _upload(client, carrier_id, "V-PASSPORT", filename="УЧЕБНОЕ-passport.png", driver_id=driver_id)
     assert denied.status_code == 409, denied.text
@@ -273,7 +279,7 @@ def test_c1_scenario_upload_consent_green_and_fixtures(client):
     )
     assert passport_green.status_code == 200, passport_green.text
     assert passport_green.json()["counter"]["x"] == 2
-    assert _item(passport_green.json(), "V-PASSPORT")["reviewed_by"] == "disp1"
+    assert _item(passport_green.json(), "V-PASSPORT")["reviewed_by"] == _user_id(client, "disp1")
 
     license_up = _upload(client, carrier_id, "V-LICENSE", filename="УЧЕБНОЕ-license.png", driver_id=driver_id)
     assert license_up.status_code == 200, license_up.text
@@ -293,7 +299,7 @@ def test_c1_scenario_upload_consent_green_and_fixtures(client):
         "green",
     )
     assert license_green.status_code == 200, license_green.text
-    assert _item(license_green.json(), "V-LICENSE")["reviewed_by"] == "sergey"
+    assert _item(license_green.json(), "V-LICENSE")["reviewed_by"] == _user_id(client, "sergey")
     three = license_green.json()
     assert three["counter"]["x"] == 3
     assert three["counter"]["label"] == f"3 из {n}"
@@ -372,7 +378,7 @@ def test_c1_only_human_sets_green_rejected_not_counted(client):
     assert _item(still, "M-OSAGO")["status"] == "review"
     assert still["counter"]["x"] == x_before
 
-    # Человек через /api/*: actor в JSON игнорируется, reviewed_by — логин из Basic.
+    # Человек через /api/*: actor в JSON игнорируется, reviewed_by — users.id из Basic.
     rejected = _human_patch(
         client,
         "disp1",
@@ -385,13 +391,13 @@ def test_c1_only_human_sets_green_rejected_not_counted(client):
     assert rejected.status_code == 200, rejected.text
     assert _item(rejected.json(), "M-OSAGO")["status"] == "rejected"
     assert rejected.json()["counter"]["x"] == x_before
-    assert _item(rejected.json(), "M-OSAGO")["reviewed_by"] == "disp1"
+    assert _item(rejected.json(), "M-OSAGO")["reviewed_by"] == _user_id(client, "disp1")
 
     greened = _human_patch(client, "disp1", carrier_id, item["id"], "green")
     assert greened.status_code == 200, greened.text
     assert _item(greened.json(), "M-OSAGO")["status"] == "green"
     assert greened.json()["counter"]["x"] == x_before + 1
-    assert _item(greened.json(), "M-OSAGO")["reviewed_by"] == "disp1"
+    assert _item(greened.json(), "M-OSAGO")["reviewed_by"] == _user_id(client, "disp1")
 
 
 def test_c1_seed_helper_matches_api(client):
@@ -459,7 +465,7 @@ def test_c1_ati_absent_mark_and_unset(client):
     assert _item(leftover, "C-ATI")["status"] == "empty"
     assert leftover["counter"]["x"] == x_before
 
-    # Человек через /api/*: actor в JSON игнорируется, reviewed_by — логин из Basic.
+    # Человек через /api/*: actor в JSON игнорируется, reviewed_by — users.id из Basic.
     marked = _human_ati(
         client,
         "disp1",
@@ -473,7 +479,7 @@ def test_c1_ati_absent_mark_and_unset(client):
     ati = _item(body, "C-ATI")
     assert ati["status"] == "green"
     assert ati["note"] == "кода ATI нет"
-    assert ati["reviewed_by"] == "disp1"
+    assert ati["reviewed_by"] == _user_id(client, "disp1")
     assert body["counter"]["x"] == x_before + 1
     assert body["counter"]["n"] == n
     assert body["counter"]["label"] == f"{x_before + 1} из {n}"
@@ -484,3 +490,49 @@ def test_c1_ati_absent_mark_and_unset(client):
     assert after["ati_absent"] is False
     assert _item(after, "C-ATI")["status"] == "empty"
     assert after["counter"]["x"] == x_before
+
+
+def test_c1_bot_secret_cannot_pose_as_human(client):
+    ids = _seed(client)
+    carrier_id = ids["ip"]["carrier_id"]
+    body = _upload(client, carrier_id, "M-OSAGO", filename="УЧЕБНОЕ-osago.png").json()
+    item = _item(body, "M-OSAGO")
+    reply = _patch(
+        client,
+        carrier_id,
+        item["id"],
+        "green",
+        {"kind": "human", "id": "test-dispatcher", "role": "dispatcher"},
+    )
+    assert reply.status_code == 403, reply.text
+    leftover = _get(client, carrier_id)
+    assert _item(leftover, "M-OSAGO")["status"] == "review"
+    assert _item(leftover, "M-OSAGO")["reviewed_by"] == ""
+
+
+def test_c1_authenticated_human_sets_green_with_user_id(client):
+    ids = _seed(client)
+    carrier_id = ids["ip"]["carrier_id"]
+    _ensure_user(client, "disp1", "dispatcher")
+    body = _upload(client, carrier_id, "M-STS", filename="УЧЕБНОЕ-sts.png").json()
+    uid = _user_id(client, "disp1")
+    greened = _human_patch(client, "disp1", carrier_id, _item(body, "M-STS")["id"], "green")
+    assert greened.status_code == 200, greened.text
+    item = _item(greened.json(), "M-STS")
+    assert item["status"] == "green"
+    assert item["reviewed_by"] == uid
+    assert item["reviewed_by"] != "disp1"
+
+
+def test_c1_ati_absent_bot_forbidden(client):
+    ids = _seed(client)
+    carrier_id = ids["ip"]["carrier_id"]
+    reply = client.post(
+        f"/s/carriers/{carrier_id}/checklist/ati-absent",
+        headers=HEADERS,
+        json={"ati_absent": True, "actor": {"kind": "human", "id": "test-dispatcher", "role": "dispatcher"}},
+    )
+    assert reply.status_code == 403, reply.text
+    view = _get(client, carrier_id)
+    assert view["ati_absent"] is False
+    assert _item(view, "C-ATI")["status"] == "empty"
