@@ -491,6 +491,32 @@ CREATE TABLE IF NOT EXISTS reminder_dispatches (
 );
 CREATE INDEX IF NOT EXISTS idx_reminder_dispatches_due
     ON reminder_dispatches(status, scheduled_at);
+
+-- N3-5: тонкий мост ramos ↔ delo-crm (ADR-E §2.2).
+-- Один ключ идемпотентности = один сохранённый ответ. Повтор с тем же ключом и тем же
+-- хешем запроса возвращает сохранённый ответ (200), с другим хешем — 409.
+CREATE TABLE IF NOT EXISTS bridge_idempotency (
+    key TEXT PRIMARY KEY,
+    request_hash TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    status_code INTEGER NOT NULL DEFAULT 200,
+    sub TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+-- Аудит пишущих вызовов моста: verified sub из X-Bridge-Session, а не actor из тела.
+CREATE TABLE IF NOT EXISTS bridge_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub TEXT NOT NULL,
+    role TEXT NOT NULL,
+    action TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    carrier_id INTEGER,
+    driver_id INTEGER,
+    replay INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bridge_audit_key ON bridge_audit(idempotency_key);
 """
 
 

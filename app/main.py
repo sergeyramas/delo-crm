@@ -70,8 +70,12 @@ def create_app() -> FastAPI:
         request.state.csrf = token
         request.state.user = None
         path = request.url.path
+        # /api/bridge/v1/* — тонкий мост: свою аутентификацию (подписанная сессия
+        # диспетчера + подпись запроса) проверяет app/bridge.py. Basic здесь не нужен.
+        if path.startswith("/api/bridge/v1/"):
+            pass
         # /api/* — тот же вход, что у экранов, либо секрет шлюза (воркер на 127.0.0.1).
-        if path.startswith("/api/"):
+        elif path.startswith("/api/"):
             if not inbound_ok(request):
                 denied = _deny_ui(request)
                 if denied is not None:
