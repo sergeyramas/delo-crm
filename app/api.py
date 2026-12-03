@@ -812,13 +812,22 @@ async def _driver_json(request: Request) -> dict | JSONResponse:
 
 
 def _driver_live_blocked(request: Request, user_id: int) -> JSONResponse | None:
-    """Живой пользователь MAX (< 900000000000) при выключенном флаге — 403."""
-    if user_id >= _LIVE_USER_THRESHOLD or request.app.state.settings.driver_api_live_users_enabled:
+    """Живой пользователь MAX (< 900000000000) без двух включённых флагов — 403.
+
+    Нужны оба рубильника: контрактный DRIVER_API_LIVE_USERS_ENABLED и глобальный
+    LIVE_MAX_USERS_ENABLED (если он задан). Любое иное значение глобального
+    рубильника блокирует живых пользователей даже при DRIVER_API_LIVE_USERS_ENABLED=1.
+    """
+    settings = request.app.state.settings
+    if user_id >= _LIVE_USER_THRESHOLD:
+        return None
+    if settings.driver_api_live_users_enabled and settings.live_max_users_enabled:
         return None
     return _driver_error(
         403,
         "live_user_blocked",
-        "Живые max_user_id (< 900000000000) запрещены (DRIVER_API_LIVE_USERS_ENABLED=0).",
+        "Живые max_user_id (< 900000000000) запрещены "
+        "(нужны DRIVER_API_LIVE_USERS_ENABLED=1 и LIVE_MAX_USERS_ENABLED=1).",
     )
 
 
@@ -832,6 +841,28 @@ def _driver_idempotency_error(request: Request) -> JSONResponse | None:
         "invalid_idempotency_key",
         "Нужен заголовок Idempotency-Key: 8–128 печатных ASCII-символов.",
     )
+
+
+def _driver_idempotency_conflict(request: Request, route: str, payload: dict) -> JSONResponse | None:
+    """409, если ключ уже использован с другим телом или для другого маршрута.
+
+    Проверка идёт до валидации полей нового тела: иначе изменённый запрос с уже
+    использованным ключом отвечал бы 422 вместо 409. Авторитетная проверка
+    повторяется внутри транзакции в ``app/driver_api.py``.
+    """
+    from app.driver_api import idempotency_conflict
+
+    key = request.headers.get("idempotency-key", "")
+    row = request.app.state.db.one(
+        "SELECT route, request_hash FROM driver_idempotency WHERE key = ?", (key,)
+    )
+    if idempotency_conflict(row, route, payload):
+        return _driver_error(
+            409,
+            "idempotency_conflict",
+            "Idempotency-Key уже использован с другим запросом.",
+        )
+    return None
 
 
 def _driver_manual_status_error(payload: dict) -> JSONResponse | None:
@@ -862,17 +893,18 @@ def _driver_apply_to_driver_error(payload: dict) -> JSONResponse | None:
     return None
 
 
-def _driver_stub() -> JSONResponse:
-    return JSONResponse(
-        {
-            "ok": False,
-            "error": "not_implemented_w3",
-            "message": "Контракт /s/driver/* будет реализован в Волне W3 (N3-2).",
-            "contract": _DRIVER_CONTRACT,
-            "stub": True,
-        },
-        status_code=501,
-    )
+def _driver_run(request: Request, route: str, handler, payload: dict, **context) -> JSONResponse:
+    """Выполнить бизнес-логику под BEGIN IMMEDIATE и вернуть единый JSON."""
+    from app.domain import now_iso
+    from app.driver_api import DriverApiError
+
+    key = request.headers.get("idempotency-key", "")
+    try:
+        with request.app.state.db.tx() as conn:
+            body = handler(conn, payload, key, now_iso(), **context)
+    except DriverApiError as exc:
+        return _driver_error(exc.status, exc.code, exc.message)
+    return JSONResponse(body, status_code=200)
 
 
 @router.get("/s/driver/health")
@@ -890,9 +922,11 @@ def driver_health(request: Request):
         "ok": True,
         "contract": _DRIVER_CONTRACT,
         "enabled": True,
-        "live_users_enabled": settings.driver_api_live_users_enabled,
+        "live_users_enabled": (
+            settings.driver_api_live_users_enabled and settings.live_max_users_enabled
+        ),
         "pd_consent_blank_approved": pd_consent_blank_approved(),
-        "stub": True,
+        "stub": False,
     }
 
 
@@ -914,14 +948,24 @@ def driver_status(request: Request, max_user_id: str | None = None):
     blocked = _driver_live_blocked(request, user_id)
     if blocked is not None:
         return blocked
-    return _driver_stub()
+    from app.domain import now_iso
+    from app.driver_api import DriverApiError, status as driver_status_view
+
+    try:
+        with request.app.state.db.tx() as conn:
+            body = driver_status_view(conn, user_id, now_iso())
+    except DriverApiError as exc:
+        return _driver_error(exc.status, exc.code, exc.message)
+    return JSONResponse(body, status_code=200)
 
 
-async def _driver_post_check(request: Request) -> tuple[dict, JSONResponse | None]:
+async def _driver_post_check(request: Request, route: str) -> tuple[dict, JSONResponse | None]:
     """Единый порядок проверок POST /s/driver/*.
 
-    Секрет → флаг → JSON → max_user_id → live gate → BLOCKER 1 → apply_to_driver
-    → Idempotency-Key. Любая ошибка — JSONResponse из _driver_error.
+    Секрет → флаг → JSON → BLOCKER 1 (manual_status/ati_absent) → live gate (если
+    max_user_id валиден) → 409 idempotency_conflict → 422 валидация
+    (max_user_id, apply_to_driver, формат Idempotency-Key). Использованный ключ
+    с другим телом важнее ошибок полей нового тела. Любая ошибка — JSONResponse.
     """
     unauthorized = _require_driver_secret(request)
     if unauthorized is not None:
@@ -932,23 +976,29 @@ async def _driver_post_check(request: Request) -> tuple[dict, JSONResponse | Non
     payload = await _driver_json(request)
     if isinstance(payload, JSONResponse):
         return {}, payload
+    # BLOCKER 1 — до live-гейта и валидации: сервис не ставит ручные статусы.
+    denied = _driver_manual_status_error(payload)
+    if denied is not None:
+        return {}, denied
     user_id = _driver_user_id_from_body(payload.get("max_user_id"))
+    if user_id is not None:
+        blocked = _driver_live_blocked(request, user_id)
+        if blocked is not None:
+            return {}, blocked
+    key_error = _driver_idempotency_error(request)
+    if key_error is None:
+        conflict = _driver_idempotency_conflict(request, route, payload)
+        if conflict is not None:
+            return {}, conflict
     if user_id is None:
         return {}, _driver_error(
             422,
             "invalid_max_user_id",
             "max_user_id — целое число больше нуля (str/bool/float и мусор не принимаются).",
         )
-    blocked = _driver_live_blocked(request, user_id)
-    if blocked is not None:
-        return {}, blocked
-    denied = _driver_manual_status_error(payload)
-    if denied is not None:
-        return {}, denied
     forbidden = _driver_apply_to_driver_error(payload)
     if forbidden is not None:
         return {}, forbidden
-    key_error = _driver_idempotency_error(request)
     if key_error is not None:
         return {}, key_error
     return payload, None
@@ -956,27 +1006,40 @@ async def _driver_post_check(request: Request) -> tuple[dict, JSONResponse | Non
 
 @router.post("/s/driver/bind")
 async def driver_bind(request: Request):
-    _payload, error = await _driver_post_check(request)
+    payload, error = await _driver_post_check(request, "/s/driver/bind")
     if error is not None:
         return error
-    return _driver_stub()
+    from app.driver_api import bind
+
+    return _driver_run(
+        request,
+        "/s/driver/bind",
+        bind,
+        payload,
+        invite_proof=request.headers.get("x-invite-proof", ""),
+        invite_signing_secret=request.app.state.settings.driver_invite_signing_secret,
+    )
 
 
 @router.post("/s/driver/consent")
 async def driver_consent(request: Request):
-    _payload, error = await _driver_post_check(request)
+    payload, error = await _driver_post_check(request, "/s/driver/consent")
     if error is not None:
         return error
     # Согласие только личное. Растиражировать его с перевозчика запрещено (ADR-E §2.4).
-    return _driver_stub()
+    from app.driver_api import consent
+
+    return _driver_run(request, "/s/driver/consent", consent, payload)
 
 
 @router.post("/s/driver/documents")
 async def driver_documents(request: Request):
-    _payload, error = await _driver_post_check(request)
+    payload, error = await _driver_post_check(request, "/s/driver/documents")
     if error is not None:
         return error
-    return _driver_stub()
+    from app.driver_api import documents
+
+    return _driver_run(request, "/s/driver/documents", documents, payload)
 
 
 # --- /api/bridge/v1/* — тонкий мост ramos ↔ delo-crm (ADR-E §2.2, N3-5) -------

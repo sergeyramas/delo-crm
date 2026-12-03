@@ -44,6 +44,10 @@ class Settings:
     driver_api_v1_enabled: bool = False
     # Живые max_user_id (< 900000000000) запрещены, пока флаг не включён явно.
     driver_api_live_users_enabled: bool = False
+    # Глобальный рубильник живых MAX-пользователей. Если LIVE_MAX_USERS_ENABLED задан,
+    # разрешает их только точное значение "1"; любое другое значение — fail-closed.
+    # Переменная не задана — действует только driver_api_live_users_enabled.
+    live_max_users_enabled: bool = True
     # N3-6: планировщик напоминаний/эскалации. Выключен по умолчанию: тик ничего
     # не отправляет и фоновых потоков не запускает. Только точное значение "1".
     reminders_enabled: bool = False
@@ -56,6 +60,11 @@ class Settings:
     # Выделенный ключ подписи моста (HMAC-SHA256), изолирован от INBOUND_SECRET /s/*.
     # Пустой или короче 32 байт — мост отвечает 503 (fail-closed). В repr не попадает.
     bridge_signing_key: str = ""
+    # N3-2: необязательная подпись приглашения для POST /s/driver/bind (HMAC-SHA256).
+    # Пусто — подпись не проверяется (шлюз bot-ati-delivery доверенный). Задана —
+    # каждая привязка обязана нести X-Invite-Proof или invite_proof, иначе 403.
+    # В repr не попадает.
+    driver_invite_signing_secret: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -85,6 +94,7 @@ class Settings:
         if messenger_check not in {"off", "mock", "live"}:
             raise RuntimeError("MESSENGER_CHECK должен быть off, mock или live.")
         display = os.environ.get("UI_DISPLAY_NAME", "").strip() or "Андрей (логист)"
+        live_max_users_enabled = _strict_flag("LIVE_MAX_USERS_ENABLED")
         return cls(
             data_dir=data_dir,
             sqlite_path=sqlite,
@@ -103,8 +113,10 @@ class Settings:
             messenger_max_token=os.environ.get("MESSENGER_MAX_TOKEN", ""),
             driver_api_v1_enabled=_strict_flag("DRIVER_API_V1_ENABLED"),
             driver_api_live_users_enabled=_strict_flag("DRIVER_API_LIVE_USERS_ENABLED"),
+            live_max_users_enabled=live_max_users_enabled,
             reminders_enabled=_strict_flag("REMINDERS_ENABLED"),
             reminders_live_users_enabled=_strict_flag("REMINDERS_LIVE_USERS_ENABLED"),
             bridge_enabled=_strict_flag("DELO_BRIDGE_ENABLED"),
             bridge_signing_key=os.environ.get("DELO_BRIDGE_SIGNING_KEY", ""),
+            driver_invite_signing_secret=os.environ.get("DRIVER_INVITE_SIGNING_SECRET", ""),
         )
