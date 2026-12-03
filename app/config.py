@@ -50,6 +50,12 @@ class Settings:
     # Живые получатели (is_training=False или max_user_id < 900000000000).
     # 0 — только синтетические учебные адресаты. Только точное значение "1".
     reminders_live_users_enabled: bool = False
+    # N3-5: тонкий мост ramos ↔ delo-crm (ADR-E §2.2). Выключен по умолчанию:
+    # любой /api/bridge/v1/* отвечает 503 bridge_disabled. Только точное значение "1".
+    bridge_enabled: bool = False
+    # Выделенный ключ подписи моста (HMAC-SHA256), изолирован от INBOUND_SECRET /s/*.
+    # Пустой или короче 32 байт — мост отвечает 503 (fail-closed). В repr не попадает.
+    bridge_signing_key: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -99,4 +105,6 @@ class Settings:
             driver_api_live_users_enabled=_strict_flag("DRIVER_API_LIVE_USERS_ENABLED"),
             reminders_enabled=_strict_flag("REMINDERS_ENABLED"),
             reminders_live_users_enabled=_strict_flag("REMINDERS_LIVE_USERS_ENABLED"),
+            bridge_enabled=_strict_flag("DELO_BRIDGE_ENABLED"),
+            bridge_signing_key=os.environ.get("DELO_BRIDGE_SIGNING_KEY", ""),
         )

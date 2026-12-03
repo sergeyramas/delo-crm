@@ -11,6 +11,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from app.logic import ApiError, apply_patch, create_inbound, detail, list_packages
+from app.bridge import router as bridge_router
 
 router = APIRouter()
 MIN_SECRET = 16
@@ -976,3 +977,9 @@ async def driver_documents(request: Request):
     if error is not None:
         return error
     return _driver_stub()
+
+
+# --- /api/bridge/v1/* — тонкий мост ramos ↔ delo-crm (ADR-E §2.2, N3-5) -------
+# Собственная аутентификация: подписанный контекст человеческой сессии диспетчера.
+# Сервисный секрет /s/* и поле actor здесь не действуют.
+router.include_router(bridge_router)
