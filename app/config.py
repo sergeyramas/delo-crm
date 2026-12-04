@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,30 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _flag(name: str, default: str = "0") -> bool:
     return os.environ.get(name, default).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _strict_flag(name: str) -> bool:
+    """Флаг /s/driver/*: только точное значение "1".
+
+    "true", "yes", "on", "2", "", " 1 " и любые другие строки — это выключено:
+    контракт с ручными статусами и ПДн нельзя включить опечаткой в окружении.
+    Значение не нормализуется: даже пробелы по краям делают флаг выключенным.
+    """
+    return os.getenv(name) == "1"
+
+
+def _positive_float(name: str, default: float) -> float:
+    """Положительное конечное число из окружения; мусор и опечатки — default."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
 
 
 @dataclass(frozen=True)
@@ -30,6 +55,42 @@ class Settings:
     messenger_tg_token: str
     messenger_wa_token: str
     messenger_max_token: str
+    # Контракт /s/driver/* (driver-api-v1). По умолчанию выключен: заглушки W2 отвечают 503.
+    driver_api_v1_enabled: bool = False
+    # Живые max_user_id (< 900000000000) запрещены, пока флаг не включён явно.
+    driver_api_live_users_enabled: bool = False
+    # Глобальный рубильник живых MAX-пользователей. Если LIVE_MAX_USERS_ENABLED задан,
+    # разрешает их только точное значение "1"; любое другое значение — fail-closed.
+    # Переменная не задана — действует только driver_api_live_users_enabled.
+    live_max_users_enabled: bool = True
+    # N3-6: планировщик напоминаний/эскалации. Выключен по умолчанию: тик ничего
+    # не отправляет и фоновых потоков не запускает. Только точное значение "1".
+    reminders_enabled: bool = False
+    # Живые получатели (is_training=False или max_user_id < 900000000000).
+    # 0 — только синтетические учебные адресаты. Только точное значение "1".
+    reminders_live_users_enabled: bool = False
+    # N3-5: тонкий мост ramos ↔ delo-crm (ADR-E §2.2). Выключен по умолчанию:
+    # любой /api/bridge/v1/* отвечает 503 bridge_disabled. Только точное значение "1".
+    bridge_enabled: bool = False
+    # Выделенный ключ подписи моста (HMAC-SHA256), изолирован от INBOUND_SECRET /s/*.
+    # Пустой или короче 32 байт — мост отвечает 503 (fail-closed). В repr не попадает.
+    bridge_signing_key: str = ""
+    # W4 N4-1: отправка подписанного заказа заказчику через мост N3-5.
+    # По умолчанию выключена: POST /s/bridge/send-order отвечает 503 send_disabled.
+    # Разрешает только точное значение "1"; true/yes/on/2 — выключено.
+    send_enabled: bool = False
+    # Водительские файлы (паспорт, ВУ, СТС) заказчику не уходят НИКОГДА.
+    # Допустимо только точное значение "0"; пустое или любое другое — False,
+    # и маршрут отвечает 503 driver_docs_forbidden (fail-closed).
+    attach_driver_docs_disabled: bool = True
+    # Таймаут SMTP-транспорта в секундах (DELO_SEND_TIMEOUT_SEC), по умолчанию 30.
+    # Транспорт внедряется в app.state.mail_transport; без него — disabled stub.
+    send_timeout_sec: float = 30.0
+    # N3-2: необязательная подпись приглашения для POST /s/driver/bind (HMAC-SHA256).
+    # Пусто — подпись не проверяется (шлюз bot-ati-delivery доверенный). Задана —
+    # каждая привязка обязана нести X-Invite-Proof или invite_proof, иначе 403.
+    # В repr не попадает.
+    driver_invite_signing_secret: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -59,6 +120,8 @@ class Settings:
         if messenger_check not in {"off", "mock", "live"}:
             raise RuntimeError("MESSENGER_CHECK должен быть off, mock или live.")
         display = os.environ.get("UI_DISPLAY_NAME", "").strip() or "Андрей (логист)"
+        live_max_users_enabled = _strict_flag("LIVE_MAX_USERS_ENABLED")
+        send_timeout = _positive_float("DELO_SEND_TIMEOUT_SEC", 30.0)
         return cls(
             data_dir=data_dir,
             sqlite_path=sqlite,
@@ -75,4 +138,16 @@ class Settings:
             messenger_tg_token=os.environ.get("MESSENGER_TG_TOKEN", ""),
             messenger_wa_token=os.environ.get("MESSENGER_WA_TOKEN", ""),
             messenger_max_token=os.environ.get("MESSENGER_MAX_TOKEN", ""),
+            driver_api_v1_enabled=_strict_flag("DRIVER_API_V1_ENABLED"),
+            driver_api_live_users_enabled=_strict_flag("DRIVER_API_LIVE_USERS_ENABLED"),
+            live_max_users_enabled=live_max_users_enabled,
+            reminders_enabled=_strict_flag("REMINDERS_ENABLED"),
+            reminders_live_users_enabled=_strict_flag("REMINDERS_LIVE_USERS_ENABLED"),
+            bridge_enabled=_strict_flag("DELO_BRIDGE_ENABLED"),
+            bridge_signing_key=os.environ.get("DELO_BRIDGE_SIGNING_KEY", ""),
+            send_enabled=_strict_flag("DELO_SEND_ENABLED"),
+            # Строго "0": отсутствие переменной тоже означает "0" (водительские файлы запрещены).
+            attach_driver_docs_disabled=os.environ.get("DELO_ATTACH_DRIVER_DOCS", "0") == "0",
+            send_timeout_sec=send_timeout,
+            driver_invite_signing_secret=os.environ.get("DRIVER_INVITE_SIGNING_SECRET", ""),
         )

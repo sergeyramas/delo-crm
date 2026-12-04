@@ -176,6 +176,106 @@ def _driver(conn, party_id: int) -> dict:
     return party
 
 
+MSG_PARTY_PASSPORT_CLOSED = "Доступ к паспорту закрыт без индивидуального согласия водителя на ПДн."
+MSG_PARTY_PASSPORT_BLANK = "Сбор реальных паспортов заблокирован до утверждения бланка согласия ПДн."
+MSG_PARTY_LICENSE_CLOSED = "Доступ к ВУ закрыт до повторного подтверждения согласия на ПДн."
+
+
+def _resolve_upload_driver(conn, party_id: int) -> tuple[dict | None, dict | None]:
+    row = conn.execute(
+        """SELECT d.* FROM packages p JOIN drivers d ON d.id = p.driver_id
+           WHERE p.driver_party_id = ? ORDER BY p.id DESC LIMIT 1""",
+        (int(party_id),),
+    ).fetchone()
+    driver = dict(row) if row is not None else None
+    carrier = None
+    if driver is not None and driver.get("carrier_id") is not None:
+        crow = conn.execute("SELECT * FROM carriers WHERE id = ?", (driver["carrier_id"],)).fetchone()
+        carrier = dict(crow) if crow is not None else None
+    return driver, carrier
+
+
+def _load_driver_and_carrier(conn, driver_id: int | None) -> tuple[dict | None, dict | None]:
+    if not driver_id:
+        return None, None
+    row = conn.execute("SELECT * FROM drivers WHERE id = ?", (int(driver_id),)).fetchone()
+    driver = dict(row) if row is not None else None
+    carrier = None
+    if driver is not None and driver.get("carrier_id") is not None:
+        crow = conn.execute("SELECT * FROM carriers WHERE id = ?", (driver["carrier_id"],)).fetchone()
+        carrier = dict(crow) if crow is not None else None
+    return driver, carrier
+
+
+def _party_pd_consent_denial(
+    conn,
+    party_id: int,
+    kind: str,
+    *,
+    for_upload: bool = False,
+    driver_id: int | None = None,
+    filename: str = "",
+    blob: bytes = b"",
+) -> tuple[str | None, int | None]:
+    """(текст отказа 403 или None, проверенный driver_id).
+
+    При загрузке привязка берётся из заявки и фиксируется в party_scans.driver_id.
+    При чтении проверяется ТОЛЬКО сохранённый driver_id скана: переназначение заявки на
+    другого водителя не открывает ранее загруженный паспорт или ВУ.
+    """
+    if kind not in ("passport", "license"):
+        return None, None
+    from app.checklist import (
+        driver_has_pd_consent,
+        is_synthetic_training_file,
+        is_training_carrier,
+        pd_consent_blank_approved,
+    )
+
+    if for_upload:
+        driver, carrier = _resolve_upload_driver(conn, party_id)
+    else:
+        driver, carrier = _load_driver_and_carrier(conn, driver_id)
+    resolved_id = int(driver["id"]) if driver is not None else None
+    if kind == "passport":
+        if driver is None or not driver_has_pd_consent(conn, carrier, driver):
+            return MSG_PARTY_PASSPORT_CLOSED, None
+        if for_upload and not pd_consent_blank_approved():
+            if not (is_training_carrier(carrier) and is_synthetic_training_file(filename, blob)):
+                return MSG_PARTY_PASSPORT_BLANK, None
+        return None, resolved_id
+    # ВУ (license): без подтверждённого водителя или при needs_reconfirm / revoked — закрыто.
+    if driver is None:
+        return MSG_PARTY_LICENSE_CLOSED, None
+    if (driver.get("consent_status") or "").strip().lower() in ("needs_reconfirm", "revoked"):
+        return MSG_PARTY_LICENSE_CLOSED, None
+    return None, resolved_id
+
+
+def _require_party_pd_consent(
+    conn,
+    party_id: int,
+    kind: str,
+    *,
+    for_upload: bool = False,
+    driver_id: int | None = None,
+    filename: str = "",
+    blob: bytes = b"",
+) -> int | None:
+    message, resolved_id = _party_pd_consent_denial(
+        conn,
+        party_id,
+        kind,
+        for_upload=for_upload,
+        driver_id=driver_id,
+        filename=filename,
+        blob=blob,
+    )
+    if message:
+        raise ApiError(403, message)
+    return resolved_id
+
+
 def save_party_scan(db: Database, party_id: int, kind: str, filename: str, blob: bytes) -> dict:
     kind = (kind or "").strip().lower()
     if kind not in SCAN_KINDS:
@@ -188,6 +288,11 @@ def save_party_scan(db: Database, party_id: int, kind: str, filename: str, blob:
         raise ApiError(404, "Карточка не найдена.")
     if existing["kind"] != "driver":
         raise ApiError(422, "Сканы СТС, прав и паспорта загружаются только на карточку водителя.")
+    # Согласие и привязка к водителю — до записи файла на диск.
+    with db.tx() as conn:
+        bound_driver_id = _require_party_pd_consent(
+            conn, party_id, kind, for_upload=True, filename=original, blob=blob
+        )
     stored = f"parties/{party_id}/{kind}_{uuid.uuid4().hex}.{ext}"
     path = (db.data_dir / "files" / stored)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -208,16 +313,17 @@ def save_party_scan(db: Database, party_id: int, kind: str, filename: str, blob:
                 conn.execute(
                     """UPDATE party_scans
                        SET stored_name = ?, original_name = ?, content_type = ?, size = ?,
-                           plate = ?, vehicle = ?, created_at = ?
+                           plate = ?, vehicle = ?, driver_id = ?, created_at = ?
                        WHERE party_id = ? AND kind = ?""",
-                    (stored, original, content_type, len(blob), plate, vehicle, moment, party["id"], kind),
+                    (stored, original, content_type, len(blob), plate, vehicle, bound_driver_id, moment, party["id"], kind),
                 )
             else:
                 conn.execute(
                     """INSERT INTO party_scans (
-                        party_id, kind, stored_name, original_name, content_type, size, plate, vehicle, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (party["id"], kind, stored, original, content_type, len(blob), plate, vehicle, moment),
+                        party_id, kind, stored_name, original_name, content_type, size,
+                        plate, vehicle, driver_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (party["id"], kind, stored, original, content_type, len(blob), plate, vehicle, bound_driver_id, moment),
                 )
     except Exception:
         path.unlink(missing_ok=True)
@@ -241,15 +347,18 @@ def _unlink_stored(data_dir: Path, stored: str) -> None:
 def scan_file(db: Database, party_id: int, kind: str) -> tuple[Path, str, str]:
     if kind not in SCAN_KINDS:
         raise ApiError(404, "Файл не найден.")
-    row = db.one(
-        """SELECT s.stored_name, s.original_name, s.content_type, p.kind AS party_kind
-           FROM party_scans s
-           JOIN parties p ON p.id = s.party_id
-           WHERE s.party_id = ? AND s.kind = ?""",
-        (party_id, kind),
-    )
-    if not row or row["party_kind"] != "driver":
-        raise ApiError(404, "Файл не найден.")
+    with db.tx() as conn:
+        row = conn.execute(
+            """SELECT s.stored_name, s.original_name, s.content_type, s.driver_id, p.kind AS party_kind
+               FROM party_scans s
+               JOIN parties p ON p.id = s.party_id
+               WHERE s.party_id = ? AND s.kind = ?""",
+            (party_id, kind),
+        ).fetchone()
+        if not row or row["party_kind"] != "driver":
+            raise ApiError(404, "Файл не найден.")
+        row = dict(row)
+        _require_party_pd_consent(conn, int(party_id), kind, for_upload=False, driver_id=row.get("driver_id"))
     path = resolve_under_files(db.data_dir, row["stored_name"])
     return path, row["original_name"], row["content_type"]
 
@@ -265,11 +374,19 @@ def client_attachments(db: Database, key: str) -> dict:
             ).fetchone()
             driver = dict(row) if row else None
         scans = {}
+        blocked = []
         if driver:
             for row in conn.execute(
                 "SELECT * FROM party_scans WHERE party_id = ?",
                 (driver["id"],),
             ).fetchall():
+                denial, _ = _party_pd_consent_denial(
+                    conn, int(driver["id"]), row["kind"], for_upload=False, driver_id=row["driver_id"]
+                )
+                if denial:
+                    # Паспорт без действующего согласия и ВУ без подтверждённого водителя / при needs_reconfirm не отдаём.
+                    blocked.append(row["kind"])
+                    continue
                 scans[row["kind"]] = dict(row)
         org = _org_row(conn, package["id"])
     number = package["number"]
@@ -292,7 +409,8 @@ def client_attachments(db: Database, key: str) -> dict:
     for kind in SCAN_KINDS:
         row = scans.get(kind)
         if row is None:
-            missing.append(kind)
+            if kind not in blocked:
+                missing.append(kind)
             continue
         attachments.append({
             "type": kind,
@@ -313,6 +431,7 @@ def client_attachments(db: Database, key: str) -> dict:
         "org_card": any(item["type"] == ORG_KIND for item in attachments),
         "attachments": attachments,
         "missing": missing,
+        "blocked": blocked,
     }
 
 
@@ -332,12 +451,15 @@ def open_client_attachment(db: Database, key: str, kind: str) -> tuple[Path, str
             if not package.get("driver_party_id"):
                 raise ApiError(404, "Вложение не найдено.")
             row = conn.execute(
-                """SELECT stored_name, original_name, content_type
+                """SELECT stored_name, original_name, content_type, driver_id
                    FROM party_scans WHERE party_id = ? AND kind = ?""",
                 (package["driver_party_id"], kind),
             ).fetchone()
             if row is None:
                 raise ApiError(404, "Вложение не найдено.")
+            _require_party_pd_consent(
+                conn, int(package["driver_party_id"]), kind, for_upload=False, driver_id=row["driver_id"]
+            )
             stored = row["stored_name"]
             filename = row["original_name"]
             content_type = row["content_type"]

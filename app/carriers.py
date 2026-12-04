@@ -260,6 +260,7 @@ def public_driver(row: dict, passport: dict | None = None, license_file: dict | 
         "license_categories": row["license_categories"],
         "consent": bool(row["consent"]),
         "consent_at": row["consent_at"],
+        "consent_status": row.get("consent_status") or "none",
         "user_is_carrier": bool(row["user_is_carrier"]),
         "gps_status": row.get("gps_status") or "off",
         "passport_file": _public_file(passport),
@@ -392,31 +393,47 @@ def _load_carrier(conn, carrier_id: int) -> dict:
     return dict(row)
 
 
-def create_carrier(conn, payload: dict, moment: str) -> dict:
+
+def _sync_checklist(conn, carrier_id: int, moment: str) -> None:
+    from app.checklist import after_fleet_change
+
+    after_fleet_change(conn, carrier_id, moment)
+
+
+def create_carrier(conn, payload: dict, moment: str, owner_login: str = "") -> dict:
+    # is_training — только серверный признак (seed_c1_training): из ввода/API не читаем, INSERT ниже ставит дефолт 0.
+    payload = {key: value for key, value in payload.items() if key != "is_training"}
     values = _carrier_values(payload, partial=False)
+    owner = clean(owner_login, 80).lower()
     cur = conn.execute(
         """INSERT INTO carriers (
-            name, kind, inn, ogrn, phone, email, max_contact, tg_contact, wa_contact, note, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            name, kind, inn, ogrn, phone, email, max_contact, tg_contact, wa_contact, note, owner_login, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             values["name"], values["kind"], values["inn"], values["ogrn"], values["phone"], values["email"],
-            values["max_contact"], values["tg_contact"], values["wa_contact"], values["note"], moment, moment,
+            values["max_contact"], values["tg_contact"], values["wa_contact"], values["note"], owner, moment, moment,
         ),
     )
-    return carrier_detail(conn, int(cur.lastrowid))
+    carrier_id = int(cur.lastrowid)
+    _sync_checklist(conn, carrier_id, moment)
+    return carrier_detail(conn, carrier_id)
 
 
 def update_carrier(conn, carrier_id: int, payload: dict, moment: str) -> dict:
+    # is_training из пайлоада игнорируется: признак учебной карточки меняет только сервер.
+    payload = {key: value for key, value in payload.items() if key != "is_training"}
     current = _load_carrier(conn, carrier_id)
     values = _carrier_values(payload, partial=True)
     _finish_carrier_rules(values, current)
     if not values:
+        _sync_checklist(conn, carrier_id, moment)
         return carrier_detail(conn, carrier_id)
     sets = ", ".join(f"{key} = ?" for key in values)
     conn.execute(
         f"UPDATE carriers SET {sets}, updated_at = ? WHERE id = ?",
         (*values.values(), moment, carrier_id),
     )
+    _sync_checklist(conn, carrier_id, moment)
     return carrier_detail(conn, carrier_id)
 
 
@@ -489,6 +506,7 @@ def create_vehicle(conn, carrier_id: int, payload: dict, moment: str) -> dict:
         ),
     )
     conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+    _sync_checklist(conn, carrier_id, moment)
     return _vehicle_public(conn, int(cur.lastrowid))
 
 
@@ -501,6 +519,7 @@ def update_vehicle(conn, carrier_id: int, vehicle_id: int, payload: dict, moment
         (*values.values(), moment, vehicle_id),
     )
     conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+    _sync_checklist(conn, carrier_id, moment)
     return _vehicle_public(conn, vehicle_id)
 
 
@@ -520,29 +539,56 @@ def _vehicle_public(conn, vehicle_id: int) -> dict:
     return public_vehicle(dict(row), _one_file(files, "sts"))
 
 
-def _driver_values(payload: dict, moment: str) -> dict:
+def _driver_values(
+    payload: dict, moment: str, *, require_consent: bool = True, optional: frozenset | set = frozenset()
+) -> dict:
+    """Значения водителя. optional — поля, которые у записи уже пусты (учебный сид, ожидающая повторного
+    согласия карточка): пустое значение такого поля не даёт 422, непустое валидируется как обычно."""
+
+    def blank(key: str, limit: int) -> bool:
+        return key in optional and not clean(payload.get(key), limit)
+
+    def need(key: str, limit: int, label: str) -> str:
+        return "" if blank(key, limit) else _need(payload.get(key), limit, label)
+
+    def date(key: str, label: str) -> str:
+        return "" if blank(key, 10) else _date(payload.get(key), label)
+
     consent = _flag(payload.get("consent"))
-    if not consent:
+    if require_consent and not consent:
         raise ApiError(422, "Нужно согласие водителя на передачу данных.")
     return {
-        "name": _need(payload.get("name"), 200, "ФИО"),
-        "birth_date": _date(payload.get("birth_date"), "Дата рождения"),
-        "phone": _phone(payload.get("phone")),
-        "passport_series": _need(payload.get("passport_series"), 20, "Серия паспорта"),
-        "passport_number": _need(payload.get("passport_number"), 20, "Номер паспорта"),
-        "passport_issued_by": _need(payload.get("passport_issued_by"), 300, "Кем выдан паспорт"),
-        "passport_issued_at": _date(payload.get("passport_issued_at"), "Дата выдачи паспорта"),
-        "passport_dept_code": _need(payload.get("passport_dept_code"), 20, "Код подразделения"),
-        "license_series": _need(payload.get("license_series"), 20, "Серия ВУ"),
-        "license_number": _need(payload.get("license_number"), 20, "Номер ВУ"),
-        "license_issued_at": _date(payload.get("license_issued_at"), "Дата выдачи ВУ"),
-        "license_issued_by": _need(payload.get("license_issued_by"), 120, "Кем выдано ВУ"),
-        "license_valid_until": _date(payload.get("license_valid_until"), "ВУ действует до"),
-        "license_categories": _need(payload.get("license_categories"), 80, "Категории ВУ"),
+        "name": need("name", 200, "ФИО"),
+        "birth_date": date("birth_date", "Дата рождения"),
+        "phone": "" if blank("phone", 80) else _phone(payload.get("phone")),
+        "passport_series": need("passport_series", 20, "Серия паспорта"),
+        "passport_number": need("passport_number", 20, "Номер паспорта"),
+        "passport_issued_by": need("passport_issued_by", 300, "Кем выдан паспорт"),
+        "passport_issued_at": date("passport_issued_at", "Дата выдачи паспорта"),
+        "passport_dept_code": need("passport_dept_code", 20, "Код подразделения"),
+        "license_series": need("license_series", 20, "Серия ВУ"),
+        "license_number": need("license_number", 20, "Номер ВУ"),
+        "license_issued_at": date("license_issued_at", "Дата выдачи ВУ"),
+        "license_issued_by": need("license_issued_by", 120, "Кем выдано ВУ"),
+        "license_valid_until": date("license_valid_until", "ВУ действует до"),
+        "license_categories": need("license_categories", 80, "Категории ВУ"),
         "consent": 1,
         "consent_at": moment,
         "user_is_carrier": _flag(payload.get("user_is_carrier")),
     }
+
+
+# Поля водителя, которые не требуются для правки других полей, если у записи они уже пусты.
+_DRIVER_OPTIONAL_KEYS = (
+    "name", "birth_date", "phone", "passport_series", "passport_number", "passport_issued_by",
+    "passport_issued_at", "passport_dept_code", "license_series", "license_number", "license_issued_at",
+    "license_issued_by", "license_valid_until", "license_categories",
+)
+
+
+def _empty_driver_keys(row: dict) -> frozenset:
+    """Поля, пустые в текущей записи водителя: их не требуем заполнить ради смены имени или телефона."""
+    return frozenset(key for key in _DRIVER_OPTIONAL_KEYS if not clean(row.get(key), 400))
 
 
 def create_driver(conn, carrier_id: int, payload: dict, moment: str) -> dict:
@@ -552,9 +598,9 @@ def create_driver(conn, carrier_id: int, payload: dict, moment: str) -> dict:
         """INSERT INTO drivers (
             carrier_id, name, birth_date, phone, passport_series, passport_number, passport_issued_by,
             passport_issued_at, passport_dept_code, license_series, license_number, license_issued_at,
-            license_issued_by, license_valid_until, license_categories, consent, consent_at, user_is_carrier,
-            created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            license_issued_by, license_valid_until, license_categories, consent, consent_at, consent_status,
+            user_is_carrier, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?)""",
         (
             carrier_id, values["name"], values["birth_date"], values["phone"], values["passport_series"],
             values["passport_number"], values["passport_issued_by"], values["passport_issued_at"],
@@ -565,23 +611,58 @@ def create_driver(conn, carrier_id: int, payload: dict, moment: str) -> dict:
         ),
     )
     conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+    _sync_checklist(conn, carrier_id, moment)
     return _driver_public(conn, int(cur.lastrowid))
 
 
 def update_driver(conn, carrier_id: int, driver_id: int, payload: dict, moment: str) -> dict:
     row = _own_driver(conn, carrier_id, driver_id)
+    # Согласие «явно» только если в payload передано истинное значение (True / "1" / "on"). Пустое поле формы
+    # (неотмеченный чекбокс) — не подтверждение.
+    explicit_consent = "consent" in payload and payload.get("consent") not in (None, "") and bool(_flag(payload.get("consent")))
+    if (row.get("consent_status") or "") == "needs_reconfirm" and not explicit_consent:
+        # Профиль можно править, пока согласие ждёт повторного подтверждения: 422 нет, согласие остаётся
+        # consent = 0 / needs_reconfirm. В confirmed переводит только явное consent = True.
+        merged = {**row, **{key: payload[key] for key in payload if payload[key] is not None and key != "consent"}}
+        if "user_is_carrier" not in payload:
+            merged["user_is_carrier"] = row["user_is_carrier"]
+        values = _driver_values(
+            merged, row["consent_at"] or "", require_consent=False, optional=_empty_driver_keys(row)
+        )
+        values["consent"] = 0
+        values["consent_status"] = "needs_reconfirm"
+        values["consent_at"] = row["consent_at"] or ""
+        sets = ", ".join(f"{key} = ?" for key in values)
+        conn.execute(
+            f"UPDATE drivers SET {sets}, updated_at = ? WHERE id = ?",
+            (*values.values(), moment, driver_id),
+        )
+        conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+        _sync_checklist(conn, carrier_id, moment)
+        return _driver_public(conn, driver_id)
     merged = {**row, **{key: payload[key] for key in payload if payload[key] is not None}}
     if "consent" not in payload:
         merged["consent"] = row["consent"]
     if "user_is_carrier" not in payload:
         merged["user_is_carrier"] = row["user_is_carrier"]
-    values = _driver_values(merged, row["consent_at"] or moment)
+    values = _driver_values(merged, row["consent_at"] or moment, optional=_empty_driver_keys(row))
+    # Явное повторное подтверждение личного согласия (было needs_reconfirm / revoked / 0). Обычная правка
+    # профиля статус согласия не меняет и унаследованное согласие в confirmed не продвигает.
+    from app.checklist import INACTIVE_CONSENT_STATUSES
+
+    if explicit_consent and (
+        not row["consent"] or (row.get("consent_status") or "") in INACTIVE_CONSENT_STATUSES
+    ):
+        values["consent_status"] = "confirmed"
+        values["consent_at"] = moment
+        values["consent_revoked_at"] = None
     sets = ", ".join(f"{key} = ?" for key in values)
     conn.execute(
         f"UPDATE drivers SET {sets}, updated_at = ? WHERE id = ?",
         (*values.values(), moment, driver_id),
     )
     conn.execute("UPDATE carriers SET updated_at = ? WHERE id = ?", (moment, carrier_id))
+    _sync_checklist(conn, carrier_id, moment)
     return _driver_public(conn, driver_id)
 
 
@@ -601,9 +682,19 @@ def _driver_public(conn, driver_id: int) -> dict:
     return public_driver(dict(row), _one_file(files, "passport"), _one_file(files, "license"))
 
 
+def _delete_checklist_items(conn, owner_type: str, owner_id: int) -> None:
+    """Чек-лист удалённого владельца не должен пережить его id (в той же транзакции)."""
+    conn.execute(
+        "DELETE FROM checklist_items WHERE owner_type = ? AND owner_id = ?",
+        (owner_type, owner_id),
+    )
+
+
 def delete_carrier(conn, data_dir: Path, carrier_id: int) -> list[str]:
     _load_carrier(conn, carrier_id)
     stored = _stored_for_carrier(conn, carrier_id)
+    vehicle_ids = [int(row["id"]) for row in conn.execute("SELECT id FROM vehicles WHERE carrier_id = ?", (carrier_id,))]
+    driver_ids = [int(row["id"]) for row in conn.execute("SELECT id FROM drivers WHERE carrier_id = ?", (carrier_id,))]
     conn.execute(
         """UPDATE packages
            SET carrier_id = NULL, vehicle_id = NULL, driver_id = NULL
@@ -611,6 +702,11 @@ def delete_carrier(conn, data_dir: Path, carrier_id: int) -> list[str]:
         (carrier_id,),
     )
     _delete_file_rows(conn, stored)
+    _delete_checklist_items(conn, "carrier", carrier_id)
+    for vehicle_id in vehicle_ids:
+        _delete_checklist_items(conn, "vehicle", vehicle_id)
+    for driver_id in driver_ids:
+        _delete_checklist_items(conn, "driver", driver_id)
     conn.execute("DELETE FROM carriers WHERE id = ?", (carrier_id,))
     return stored
 
@@ -620,6 +716,7 @@ def delete_vehicle(conn, data_dir: Path, carrier_id: int, vehicle_id: int) -> li
     stored = [row["stored_name"] for row in _files_for(conn, "vehicle", vehicle_id)]
     conn.execute("UPDATE packages SET vehicle_id = NULL WHERE vehicle_id = ?", (vehicle_id,))
     _delete_file_rows(conn, stored)
+    _delete_checklist_items(conn, "vehicle", vehicle_id)
     conn.execute("DELETE FROM vehicles WHERE id = ?", (vehicle_id,))
     return stored
 
@@ -629,6 +726,7 @@ def delete_driver(conn, data_dir: Path, carrier_id: int, driver_id: int) -> list
     stored = [row["stored_name"] for row in _files_for(conn, "driver", driver_id)]
     conn.execute("UPDATE packages SET driver_id = NULL WHERE driver_id = ?", (driver_id,))
     _delete_file_rows(conn, stored)
+    _delete_checklist_items(conn, "driver", driver_id)
     conn.execute("DELETE FROM drivers WHERE id = ?", (driver_id,))
     return stored
 
@@ -671,6 +769,17 @@ def save_fleet_file(
     file_kind = clean(file_kind, 20).lower() or "doc"
     if file_kind not in {"doc", "sts", "passport", "license"}:
         raise ApiError(422, "Неизвестный тип файла.")
+    if file_kind == "passport":
+        # Старый маршрут (/s/carriers/{id}/files, /carriers/{id}/files): паспорт только при действующем
+        # личном согласии именно этого водителя. Проверка до записи файла на диск.
+        from app.checklist import require_driver_passport_upload, require_passport_blank_approved
+
+        require_driver_passport_upload(conn, carrier_id, int(driver_id or 0))
+        # Боевые паспора принимаем только после утверждения бланка согласия (PD_CONSENT_BLANK_APPROVED=1).
+        # Точный байтовый плейсхолдер SCAN_STUB (seed_doronin) — не скан паспорта и ПДн не несёт:
+        # демо-сид не падает без флага; согласие водителя проверяется выше всегда.
+        if blob != SCAN_STUB:
+            require_passport_blank_approved(_load_carrier(conn, carrier_id), filename, blob)
     ext, content_type = sniff(filename, blob)
     original = display_name(filename, ext)
     if file_kind == "sts":
@@ -729,12 +838,37 @@ def save_fleet_file(
     return _public_file(dict(saved))
 
 
+def fleet_file_carrier_id(conn, file_row: dict) -> int | None:
+    """К какому перевозчику относится файл: carrier → owner_id, vehicle/driver → carrier_id владельца."""
+    kind = file_row.get("owner_kind")
+    owner_id = file_row.get("owner_id")
+    if owner_id is None:
+        return None
+    if kind == "carrier":
+        return int(owner_id)
+    if kind == "vehicle":
+        row = conn.execute("SELECT carrier_id FROM vehicles WHERE id = ?", (owner_id,)).fetchone()
+    elif kind == "driver":
+        row = conn.execute("SELECT carrier_id FROM drivers WHERE id = ?", (owner_id,)).fetchone()
+    else:
+        return None
+    return int(row["carrier_id"]) if row else None
+
+
+def fleet_file_from_row(data_dir: Path, row: dict) -> tuple[Path, str, str]:
+    """Путь, имя и тип из строки, уже прочитанной и проверенной в транзакции.
+
+    Повторного SELECT по file_id нет: проверка доступа и выдача относятся к одной и той же записи.
+    """
+    path = resolve_under_files(data_dir, row["stored_name"])
+    return path, row["original_name"], row["content_type"]
+
+
 def fleet_file_path(db, file_id: int) -> tuple[Path, str, str]:
     row = db.one("SELECT * FROM fleet_files WHERE id = ?", (file_id,))
     if not row:
         raise ApiError(404, "Файл не найден.")
-    path = resolve_under_files(db.data_dir, row["stored_name"])
-    return path, row["original_name"], row["content_type"]
+    return fleet_file_from_row(db.data_dir, row)
 
 
 def readiness(expeditor: dict, carrier: dict | None, vehicle: dict | None, driver: dict | None) -> dict:
@@ -837,15 +971,37 @@ def _bundle(conn, carrier_id: int, vehicle_id: int, driver_id: int) -> tuple[dic
     return detail, vehicle, driver
 
 
+KARTOCHKA_PREFIX = "kartochka-perevozchika"
+
+
 def kartochka_path(number: str) -> str:
+    """Новый уникальный путь на каждую версию PDF.
+
+    Пересборка никогда не перезаписывает файл, который в этот момент отдаётся старому водителю:
+    у каждой версии своё имя и своя строка files с владельцем на момент сборки.
+    """
     if "/" in number or "\\" in number or number.startswith("."):
         raise ApiError(422, "Некорректный номер пакета.")
-    return f"packages/{number}/kartochka-perevozchika.pdf"
+    return f"packages/{number}/{KARTOCHKA_PREFIX}-{uuid.uuid4().hex[:12]}.pdf"
+
+
+def is_kartochka_stored(stored_name: str) -> bool:
+    base = str(stored_name or "").rsplit("/", 1)[-1]
+    return base.startswith(KARTOCHKA_PREFIX) and base.endswith(".pdf")
+
+
+def _require_kartochka_consent(conn, driver_id) -> None:
+    """Карточка несёт паспортные реквизиты водителя: без действующего личного согласия — 403."""
+    from app.checklist import require_kartochka_consent
+
+    require_kartochka_consent(conn, driver_id)
 
 
 def build_for(conn, carrier_id: int, vehicle_id: int, driver_id: int, user: dict | None) -> bytes:
     expeditor = load_expeditor(conn)
     carrier, vehicle, driver = _bundle(conn, carrier_id, vehicle_id, driver_id)
+    # До сборки PDF: согласие именно этого водителя (включая needs_reconfirm / revoked).
+    _require_kartochka_consent(conn, driver_id)
     return render_kartochka(expeditor, carrier, vehicle, driver, dispatcher_line(expeditor, user))
 
 
@@ -894,28 +1050,31 @@ def assign_package(conn, package: dict, carrier_id: int | None, vehicle_id: int 
 
 
 def store_kartochka(conn, data_dir: Path, package: dict, blob: bytes, moment: str, actor: str) -> dict:
+    # Блокируем сохранение PDF с паспортными реквизитами до записи на диск, даже если blob пришёл извне.
+    _require_kartochka_consent(conn, package.get("driver_id"))
     stored = kartochka_path(package["number"])
     path = data_dir / "files" / stored
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(blob)
     original = "kartochka-perevozchika.pdf"
-    row = conn.execute(
-        "SELECT id FROM files WHERE package_id = ? AND stored_name = ?",
-        (package["id"], stored),
+    # Версия всегда новая (уникальный путь): старый PDF и его строку files не трогаем, ими продолжает
+    # владеть тот водитель, чьи реквизиты в нём были.
+    # Владелец PDF — перевозчик и водитель на момент сборки: в файле его паспортные реквизиты и реквизиты перевозчика.
+    owner_carrier = int(package["carrier_id"]) if package.get("carrier_id") else None
+    owner_driver = int(package["driver_id"]) if package.get("driver_id") else None
+    cur = conn.execute(
+        """INSERT INTO files (package_id, stored_name, original_name, size, created_at, carrier_id, driver_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (package["id"], stored, original, len(blob), moment, owner_carrier, owner_driver),
+    )
+    file_id = int(cur.lastrowid)
+    doc = conn.execute(
+        "SELECT id FROM documents WHERE package_id = ? AND title = ? ORDER BY id DESC LIMIT 1",
+        (package["id"], "Карточка перевозчика"),
     ).fetchone()
-    if row:
-        file_id = int(row["id"])
-        conn.execute(
-            "UPDATE files SET size = ?, created_at = ? WHERE id = ?",
-            (len(blob), moment, file_id),
-        )
+    if doc:
+        conn.execute("UPDATE documents SET file_id = ?, created_at = ? WHERE id = ?", (file_id, moment, int(doc["id"])))
     else:
-        cur = conn.execute(
-            """INSERT INTO files (package_id, stored_name, original_name, size, created_at)
-               VALUES (?, ?, ?, ?, ?)""",
-            (package["id"], stored, original, len(blob), moment),
-        )
-        file_id = int(cur.lastrowid)
         conn.execute(
             """INSERT INTO documents (package_id, title, note, state_label, file_id, created_at)
                VALUES (?, ?, ?, ?, ?, ?)""",
@@ -952,6 +1111,8 @@ def store_kartochka(conn, data_dir: Path, package: dict, blob: bytes, moment: st
 def assemble_package(conn, data_dir: Path, package: dict, user: dict | None, moment: str, actor: str) -> dict:
     if not package.get("carrier_id") or not package.get("vehicle_id") or not package.get("driver_id"):
         raise ApiError(422, "Сначала выберите перевозчика, ТС и водителя.")
+    # Согласие водителя — до сборки PDF и до записи файла (build_for и store_kartochka проверяют ещё раз).
+    _require_kartochka_consent(conn, package["driver_id"])
     blob = build_for(conn, package["carrier_id"], package["vehicle_id"], package["driver_id"], user)
     saved = store_kartochka(conn, data_dir, package, blob, moment, actor)
     saved["pdf"] = blob
@@ -1129,8 +1290,14 @@ def package_linked_files(conn, package: dict) -> list[dict]:
     if driver_id:
         driver = conn.execute("SELECT name FROM drivers WHERE id = ?", (driver_id,)).fetchone()
         who = driver["name"] if driver else "Водитель"
+        # Паспорт — только при действующем согласии, ВУ — пока согласие не needs_reconfirm / revoked.
+        from app.checklist import pd_file_read_allowed
+
         add(
-            [row for row in _files_for(conn, "driver", int(driver_id)) if row["file_kind"] in {"passport", "license"}],
+            [
+                row for row in _files_for(conn, "driver", int(driver_id))
+                if row["file_kind"] in {"passport", "license"} and pd_file_read_allowed(conn, row)
+            ],
             who,
         )
     client_id = package.get("client_id")
@@ -1222,9 +1389,11 @@ def haul_view(db, package: dict, query: str, client_query: str = "") -> dict:
                 }, *clients]
         state = readiness(expeditor, selected, vehicle, driver)
         stored = conn.execute(
-            "SELECT id FROM files WHERE package_id = ? AND stored_name = ?",
-            (package["id"], kartochka_path(package["number"])),
-        ).fetchone()
+            "SELECT id, stored_name FROM files WHERE package_id = ? ORDER BY id DESC",
+            (package["id"],),
+        ).fetchall()
+        # Последняя версия карточки (у каждой сборки своё имя файла).
+        stored = next((item for item in stored if is_kartochka_stored(item["stored_name"])), None)
     same = False
     if selected and driver:
         same = bool(driver["user_is_carrier"]) or (

@@ -146,7 +146,10 @@ def test_api_crud_files_assign_and_pdf(client):
         "SELECT stored_name FROM files WHERE package_id = ? ORDER BY id DESC LIMIT 1",
         (package["id"],),
     )
-    assert row["stored_name"] == f"packages/{package['number']}/kartochka-perevozchika.pdf"
+    # N1-3 r3: каждая сборка пишет новый уникальный файл kartochka-perevozchika-<12hex>.pdf.
+    assert row["stored_name"].startswith(
+        f"packages/{package['number']}/kartochka-perevozchika-"
+    ) and row["stored_name"].endswith(".pdf")
     path = client.app.state.db.data_dir / "files" / row["stored_name"]
     assert path.is_file()
     assert client.app.state.db.one("SELECT COUNT(*) AS n FROM outbound_messages")["n"] == 0
@@ -237,7 +240,11 @@ def test_negotiations_stay_and_tracker_hooks(client):
     assert "получено" in fresh.text
 
 
-def test_add_forms_and_scans_follow_the_package(client):
+def test_add_forms_and_scans_follow_the_package(client, monkeypatch):
+    # Тест имитирует работу при утверждённом бланке согласия ПДн: без флага сбор боевого
+    # паспорта на неучебного перевозчика (образец Доронина) блокируется (403).
+    # Сам отказ без флага проверяется в test_checklist_n1_3_consent.py.
+    monkeypatch.setenv("PD_CONSENT_BLANK_APPROVED", "1")
     ids = _doronin(client)
     package = _package(client)
     menu = client.get("/carriers")
@@ -305,7 +312,10 @@ def test_add_forms_and_scans_follow_the_package(client):
     assert "license.pdf" in fresh.text
 
 
-def test_carrier_card_adds_driver_and_vehicle_inside(client):
+def test_carrier_card_adds_driver_and_vehicle_inside(client, monkeypatch):
+    # См. test_add_forms_and_scans_follow_the_package: паспорт создаваемого водителя —
+    # боевой скан на неучебном перевозчике, поэтому нужен утверждённый бланк согласия.
+    monkeypatch.setenv("PD_CONSENT_BLANK_APPROVED", "1")
     ids = _doronin(client)
     carrier_id = ids["carrier_id"]
     page = client.get(f"/carriers/{carrier_id}")
